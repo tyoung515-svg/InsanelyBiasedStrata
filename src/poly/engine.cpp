@@ -2,6 +2,7 @@
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
 
+#include "bailingmoe3.hpp"
 #include "deepseek4.hpp"
 #include "gemma4.hpp"
 #include "glm5next.hpp"
@@ -994,6 +995,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (name == "gemma4") return std::make_unique<Gemma4>();
         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
+        if (name == "bailingmoe3") return std::make_unique<BailingMoe3>(false);
+        if (name == "bailingmoe3_loop") return std::make_unique<BailingMoe3>(true);
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
     };
     int cards = 1, devices = 1;
@@ -2845,7 +2848,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // does the shared expert and the routing itself: up() leaves them out, and moe() would then miss them, so
     // the halves (which call moe() directly) are not for such a window.
     const bool streamed = mmq_ && n >= opt_.stage_rows && opt_.stage_rows < kStageRows;
-    if (n > 1 && windowed_ && !all_cached() && halves_ && !streamed) {
+    if (n > 1 && windowed_ && !all_cached() && halves_ && !streamed && !has_loop()) {
         const int first[3] = {0, (n + 1) / 2, n};   // half k is the tokens [first[k], first[k + 1])
         const unsigned bits = snap_bits_;           // the window's tokens that leave the recurrent state
         int at = 0;
@@ -2938,26 +2941,82 @@ void Engine::run(const int32_t* tokens, int n) {
         void*& pass = passes_[key];
         if (!pass)
             pass = record([&] {
-                for (int il = lo_; il < hi_; ++il) {
+                auto exec_one = [&](int il) {
                     Layer& L = layers_[(size_t) il];
                     layer_head(L, il, n);
-                    if (!L.moe) continue;
+                    if (!L.moe) return;
                     moe_shared(L, il, n);
                     moe_card(L, il, n);
                     layer_tail(L, il, n);
+                };
+                if (!has_loop()) {
+                    for (int il = lo_; il < hi_; ++il) exec_one(il);
+                } else {
+                    const int cs_i = loop_start(), ce_i = loop_end(), np = loop_passes();
+                    set_loop_pass(0);
+                    for (int il = lo_; il < cs_i; ++il) exec_one(il);
+                    for (int p = 0; p < np; ++p) {
+                        on_loop_pass(p, n);
+                        set_loop_pass(p);
+                        for (int il = cs_i; il < ce_i; ++il) {
+                            exec_one(il);
+                            on_loop_layer_done(il, p, n);
+                        }
+                    }
+                    set_loop_pass(0);
+                    for (int il = ce_i; il < hi_; ++il) exec_one(il);
                 }
             });
         ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
-        for (int il = lo_; il < hi_; ++il) stats_.gpu_experts += layers_[(size_t) il].moe ? n * n_used_ : 0;
+        if (!has_loop()) {
+            for (int il = lo_; il < hi_; ++il) stats_.gpu_experts += layers_[(size_t) il].moe ? n * n_used_ : 0;
+        } else {
+            const int cs_i = loop_start(), ce_i = loop_end(), np = loop_passes();
+            for (int il = lo_; il < hi_; ++il) {
+                const int mult = (il >= cs_i && il < ce_i) ? np : 1;
+                if (layers_[(size_t) il].moe) stats_.gpu_experts += (int64_t) mult * n * n_used_;
+            }
+        }
         return;
     }
-    for (int il = lo_; il < hi_; ++il) {
-        Layer& L = layers_[(size_t) il];
-        up(il, n, (size_t) n - 1);
-        if (!L.moe) continue;
-        if (batched(L, n)) moe_rows(L, il, n);
-        else if (!on_card(il, n, (size_t) n - 1) && moe(L, il, n)) moe_add(n);
-        tail(il, n, (size_t) n - 1);
+    if (!has_loop()) {
+        for (int il = lo_; il < hi_; ++il) {
+            Layer& L = layers_[(size_t) il];
+            up(il, n, (size_t) n - 1);
+            if (!L.moe) continue;
+            if (batched(L, n)) moe_rows(L, il, n);
+            else if (!on_card(il, n, (size_t) n - 1) && moe(L, il, n)) moe_add(n);
+            tail(il, n, (size_t) n - 1);
+        }
+    } else {
+        auto exec_one = [&](int il) {
+            Layer& L = layers_[(size_t) il];
+            layer_head(L, il, n);
+            if (!L.moe) return;
+            if (batched(L, n)) {
+                moe_rows(L, il, n);
+            } else {
+                ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+                moe_shared(L, il, n);
+                if (card && moe_card(L, il, n)) stats_.gpu_experts += n * n_used_;
+                else if (moe(L, il, n)) moe_add(n);
+            }
+            dbg("ffn", il, fo_, n_embd_);
+            layer_tail(L, il, n);
+        };
+        const int cs_i = loop_start(), ce_i = loop_end(), np = loop_passes();
+        set_loop_pass(0);
+        for (int il = lo_; il < cs_i; ++il) exec_one(il);
+        for (int p = 0; p < np; ++p) {
+            on_loop_pass(p, n);
+            set_loop_pass(p);
+            for (int il = cs_i; il < ce_i; ++il) {
+                exec_one(il);
+                on_loop_layer_done(il, p, n);
+            }
+        }
+        set_loop_pass(0);
+        for (int il = ce_i; il < hi_; ++il) exec_one(il);
     }
 }
 
@@ -3023,7 +3082,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
         ~Clear() { p = nullptr; }
     } clear{rows_of_};
     std::vector<int> key;
-    for (int il = lo_; il < hi_; ++il) {
+    const bool step_replay = replay && !has_loop();
+    auto step_layer = [&](int il) {
         Layer& L = layers_[(size_t) il];
         if (batch_heads()) {
             const int64_t keep = pos_;
@@ -3036,7 +3096,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
             pos_ = keep;
             rows_of_ = rows.data();
             n_rows_of_ = n;
-            if (replay && L.fixed) {
+            if (step_replay && L.fixed) {
                 void*& made = L.rows_heads[key];
                 if (!made) made = record([&] { layer_head(L, il, n); });
                 ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
@@ -3050,20 +3110,20 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
                 shift_rows(i);
                 pos_ = at[(size_t) i];
                 const size_t head = (size_t) head_key(il, 1) * recs + 3 * wn + (size_t) i;
-                if (replay && L.fixed) replayed(L.heads, head, [&] { layer_head(L, il, 1); });
+                if (step_replay && L.fixed) replayed(L.heads, head, [&] { layer_head(L, il, 1); });
                 else layer_head(L, il, 1);
                 shift_rows(-i);
                 pos_ = at[(size_t) i];
             }
         }
-        if (!L.moe) continue;
+        if (!L.moe) return;
         if (batched(L, n)) {
             moe_rows(L, il, n);
         } else {
             ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-            if (replay) replayed(L.shared, rec, [&] { moe_shared(L, il, n); });
+            if (step_replay) replayed(L.shared, rec, [&] { moe_shared(L, il, n); });
             else moe_shared(L, il, n);
-            if (card && L.card == 1 && replay) {
+            if (card && L.card == 1 && step_replay) {
                 replayed(L.card_moe, rec, [&] { moe_card(L, il, n); });
                 stats_.gpu_experts += n * n_used_;
             } else if (card && moe_card(L, il, n)) {
@@ -3072,8 +3132,25 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
                 moe_add(n);
             }
         }
-        if (replay && L.fixed) replayed(L.tail, rec, [&] { layer_tail(L, il, n); });
+        if (step_replay && L.fixed) replayed(L.tail, rec, [&] { layer_tail(L, il, n); });
         else layer_tail(L, il, n);
+    };
+    if (!has_loop()) {
+        for (int il = lo_; il < hi_; ++il) step_layer(il);
+    } else {
+        const int cs_i = loop_start(), ce_i = loop_end(), np = loop_passes();
+        set_loop_pass(0);
+        for (int il = lo_; il < cs_i; ++il) step_layer(il);
+        for (int p = 0; p < np; ++p) {
+            on_loop_pass(p, n);
+            set_loop_pass(p);
+            for (int il = cs_i; il < ce_i; ++il) {
+                step_layer(il);
+                on_loop_layer_done(il, p, n);
+            }
+        }
+        set_loop_pass(0);
+        for (int il = ce_i; il < hi_; ++il) step_layer(il);
     }
 
     if (next_) {
@@ -3239,7 +3316,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         share = [&, to](int done, int of) { return (*asked)(lo_ * of + done * (to - lo_), n_layer_ * of); };
         return (const std::function<bool(int, int)>*) &share;
     };
-    if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead) {
+    if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead || has_loop()) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.

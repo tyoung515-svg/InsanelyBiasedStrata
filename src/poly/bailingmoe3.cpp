@@ -1,0 +1,571 @@
+// src/poly/bailingmoe3.cpp - InclusionAI Ling-3.0-tiny (bailingmoe3) & looped-depth (bailingmoe3_loop) layers.
+// Reference math: llama.cpp src/models/bailingmoe3.cpp and bailingmoe3-loop.cpp.
+#include "bailingmoe3.hpp"
+
+#include "runtime.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/poly/kernels.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+namespace strata::poly {
+namespace {
+
+constexpr int kConv = 4;
+constexpr int kMlaSplits = 32;
+constexpr int kMlaSplitMaxRows = 8;
+constexpr float kMinWeightSum = 6.103515625e-5f;
+constexpr float kLoopNormEps = 1e-6f;
+
+}  // namespace
+
+void BailingMoe3::begin_pass() {
+    blocks_.assign(layers_.size(), Block{});
+    n_kda_slots_ = n_mla_slots_ = 0;
+    gate_rank_kda_ = 0;
+    active_pass_ = 0;
+}
+
+void BailingMoe3::load_geometry() {
+    load_shape();
+    auto find = [&](const char* key) { return meta_in(*gg_, key); };
+    auto need = [](bool ok, const char* what) {
+        if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
+    };
+
+    // Disable MTP draft block for now on bailingmoe3 / bailingmoe3_loop (trunk runs directly).
+    if (draft_) {
+        draft_ = false;
+        block_layer_ = false;
+        block_ = nullptr;
+    }
+
+    n_ff_ = shape_i("feed_forward_length");
+    n_head_ = shape_i("attention.head_count");
+    kda_dim_ = shape_i("kda.head_dim");
+    kda_lb_ = shape_f("kda.gate_lower_bound");
+    d_inner_ = n_head_ * kda_dim_;
+
+    mla_k_ = shape_i("attention.key_length_mla");
+    mla_v_ = shape_i("attention.value_length_mla");
+    kv_rank_ = shape_i("attention.kv_lora_rank");
+    const MetaValue* qr = find("attention.q_lora_rank");
+    q_rank_ = qr ? (int) qr->u : 0;
+    qk_rope_ = shape_i("rope.dimension_count");
+    qk_nope_ = mla_k_ - qk_rope_;
+    mla_k_cache_ = kv_rank_ + qk_rope_;
+
+    const MetaValue* lead = find("leading_dense_block_count");
+    n_dense_lead_ = lead ? (int) lead->u : 0;
+    const MetaValue* ws = find("expert_weights_scale");
+    w_scale_ = ws ? (float) ws->f : 1.f;
+    const MetaValue* wn = find("expert_weights_norm");
+    w_norm_ = wn ? (wn->u != 0) : false;
+    const MetaValue* gf = find("expert_gating_func");
+    gating_func_ = gf ? (int) gf->u : 2;
+    const MetaValue* sh_cnt = find("expert_shared_count");
+    const int n_sh = sh_cnt ? (int) sh_cnt->u : 1;
+    if (!find("expert_shared_feed_forward_length")) {
+        n_ff_shexp_ = n_ff_exp_ * std::max(1, n_sh);
+    }
+
+    // RoPE (LLAMA_ROPE_TYPE_NORM, interleaved pairs)
+    const MetaValue* fb = find("rope.freq_base");
+    const float freq_base = fb ? (float) fb->f : 10000.f;
+    rope_ = Rope{};
+    rope_.theta_scale = std::pow(freq_base, -2.f / (float) qk_rope_);
+    if (const MetaValue* rf = find("rope.scaling.factor"); rf && rf->f > 0.0) {
+        rope_.freq_scale = 1.f / (float) rf->f;
+    }
+
+    need(shape_i("ssm.conv_kernel") == kConv, "ssm.conv_kernel is not 4");
+    need(kda_dim_ > 0 && kda_dim_ % 32 == 0 && kda_dim_ <= 256, "kda.head_dim is not a multiple of 32 up to 256");
+    need(kda_lb_ < 0.f, "kda.gate_lower_bound must be negative");
+    need(qk_rope_ > 0 && qk_rope_ % 2 == 0 && qk_nope_ > 0, "bad MLA rope/nope dimensions");
+    need(mla_k_cache_ <= 1024, "MLA kv_lora_rank + rope_dim exceeds 1024");
+    need(gating_func_ == 1 || gating_func_ == 2, "expert_gating_func must be softmax (1) or sigmoid (2)");
+
+    clamp_exp_ = clamp_limits(find("swiglu_clamp_exp"), n_layer_);
+    clamp_shexp_ = find("swiglu_clamp_shexp") ? clamp_limits(find("swiglu_clamp_shexp"), n_layer_) : clamp_exp_;
+
+    if (looped_) {
+        core_start_ = shape_i("loop.start");
+        core_end_ = shape_i("loop.end");
+        n_passes_file_ = shape_i("loop.count");
+        gate_rank_ = shape_i("loop.gate_rank");
+        need(n_passes_file_ >= 1 && gate_rank_ > 0 && core_start_ >= 0 && core_start_ < core_end_ &&
+                 core_end_ <= n_layer_,
+             "invalid loop.{start,end,count,gate_rank}");
+        n_passes_run_ = n_passes_file_;
+        int req = opt_.loop_count;
+        if (req <= 0) {
+            if (const char* env = std::getenv("STRATA_LOOP_COUNT")) req = std::atoi(env);
+            else if (const char* env2 = std::getenv("LLAMA_LOOP_COUNT")) req = std::atoi(env2);
+        }
+        if (req > 0) {
+            if (req <= n_passes_file_) {
+                n_passes_run_ = req;
+                if (n_passes_run_ != n_passes_file_)
+                    std::fprintf(stderr, "strata-poly: bailingmoe3_loop: loop count override %d (file has %d)\n",
+                                 n_passes_run_, n_passes_file_);
+            } else {
+                std::fprintf(stderr, "strata-poly: bailingmoe3_loop: ignoring loop_count=%d > file loop.count=%d\n",
+                             req, n_passes_file_);
+            }
+        }
+    }
+}
+
+void BailingMoe3::load_layer(int il) {
+    Layer& L = layers_[(size_t) il];
+    Block& B = blocks_[(size_t) il];
+    auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
+    auto mat = [&](const char* n, int64_t a, int64_t b, Want w = kAnyMat) {
+        return upload(tensor(il, n), blk(il, n), a, b, w);
+    };
+    auto has = [&](const char* n) { return tensor(il, n) != nullptr; };
+    auto rank = [&](const char* n) {
+        const TensorInfo* t = tensor(il, n);
+        if (!t || t->shape.size() < 2) throw std::runtime_error("the GGUF has no matrix " + blk(il, n));
+        return (int64_t) t->shape[1];
+    };
+
+    const bool in_core = looped_ && il >= core_start_ && il < core_end_;
+    B.n_slots = (in_core && n_passes_run_ > 1) ? n_passes_run_ : 1;
+
+    L.attn_norm = f32("attn_norm.weight", n_embd_);
+    L.ffn_norm = f32("ffn_norm.weight", n_embd_);
+    L.fixed = true;  // both KDA and MLA support CUDA graph capture via at_
+
+    B.mla = has("attn_kv_a_mqa.weight");
+    if (B.mla) {
+        if (q_rank_ > 0) {
+            B.q_a = mat("attn_q_a.weight", n_embd_, q_rank_);
+            B.q_a_norm = f32("attn_q_a_norm.weight", q_rank_);
+            B.q_b = mat("attn_q_b.weight", q_rank_, (int64_t) n_head_ * mla_k_);
+        } else {
+            B.wq_direct = mat("attn_q.weight", n_embd_, (int64_t) n_head_ * mla_k_);
+        }
+        B.kv_a = mat("attn_kv_a_mqa.weight", n_embd_, mla_k_cache_);
+        B.kv_a_norm = f32("attn_kv_a_norm.weight", kv_rank_);
+        B.k_b = mat("attn_k_b.weight", qk_nope_, (int64_t) kv_rank_ * n_head_, kFloatMat);
+        B.v_b = mat("attn_v_b.weight", kv_rank_, (int64_t) mla_v_ * n_head_, kFloatMat);
+        if (has("attn_gate.weight")) B.attn_gate = mat("attn_gate.weight", n_embd_, n_head_);
+        B.wo = mat("attn_output.weight", (int64_t) n_head_ * mla_v_, n_embd_);
+        if (runs(il)) n_mla_slots_ += B.n_slots;
+    } else {
+        B.wq = mat("attn_q.weight", n_embd_, d_inner_);
+        B.wk = mat("attn_k.weight", n_embd_, d_inner_);
+        B.wv = mat("attn_v.weight", n_embd_, d_inner_);
+        B.wo = mat("attn_output.weight", d_inner_, n_embd_);
+        B.conv_q = f32("ssm_conv1d_q.weight", kConv, d_inner_);
+        B.conv_k = f32("ssm_conv1d_k.weight", kConv, d_inner_);
+        B.conv_v = f32("ssm_conv1d_v.weight", kConv, d_inner_);
+
+        B.has_f_b = has("ssm_f_b.weight");
+        if (B.has_f_b) {
+            const int64_t fr = rank("ssm_f_a.weight");
+            gate_rank_kda_ = std::max(gate_rank_kda_, fr);
+            B.f_a = mat("ssm_f_a.weight", n_embd_, fr);
+            B.f_b = mat("ssm_f_b.weight", fr, d_inner_);
+        } else {
+            B.f_a = mat("ssm_f_a.weight", n_embd_, d_inner_);
+        }
+        B.dt_b = f32("ssm_dt.bias", d_inner_);
+        B.beta = mat("ssm_beta.weight", n_embd_, n_head_);
+
+        // bailingmoe3.cpp computes gate = lower_bound * sigmoid(g1 * ssm_a).
+        // kda_step_kernel computes exp(lower_bound / (1 + exp(g1 * a_dev))) = exp(lower_bound * sigmoid(-(g1 * a_dev))).
+        // Negating ssm_a on upload matches bailingmoe3.cpp regardless of ssm_a's stored sign.
+        const TensorInfo* a_t = tensor(il, "ssm_a");
+        if (!a_t || (int64_t) a_t->elements() != n_head_)
+            throw std::runtime_error(blk(il, "ssm_a") + " missing or wrong size");
+        const int64_t a0 = (int64_t) a_t->shape[0];
+        const int64_t a1 = (int64_t) (a_t->elements() / std::max<uint64_t>(a_t->shape[0], 1));
+        B.a = upload(a_t, blk(il, "ssm_a"), a0, a1, kF32, [](float v) { return -v; });
+
+        B.has_g_b = has("ssm_g_b.weight");
+        if (B.has_g_b) {
+            const int64_t gr = rank("ssm_g_a.weight");
+            gate_rank_kda_ = std::max(gate_rank_kda_, gr);
+            B.g_a = mat("ssm_g_a.weight", n_embd_, gr);
+            B.g_b = mat("ssm_g_b.weight", gr, d_inner_);
+        } else {
+            B.g_a = mat("ssm_g_a.weight", n_embd_, d_inner_);
+        }
+        B.o_norm = f32("ssm_norm.weight", kda_dim_);
+        if (runs(il)) n_kda_slots_ += B.n_slots;
+    }
+
+    if (in_core && n_passes_run_ > 1) {
+        B.has_loop_ctrl = true;
+        B.loop_msg_query = f32("loop_msg_query.weight", n_embd_, 2);
+        B.loop_attn_down = f32("loop_attn_ctrl_down.weight", (int64_t) 2 * n_embd_, gate_rank_);
+        B.loop_attn_gain = f32("loop_attn_ctrl_gain.weight", gate_rank_, n_embd_);
+        B.loop_attn_forget = f32("loop_attn_ctrl_forget.weight", gate_rank_, n_embd_);
+        B.loop_ffn_down = f32("loop_ffn_ctrl_down.weight", (int64_t) 2 * n_embd_, gate_rank_);
+        B.loop_ffn_gain = f32("loop_ffn_ctrl_gain.weight", gate_rank_, n_embd_);
+        B.loop_ffn_forget = f32("loop_ffn_ctrl_forget.weight", gate_rank_, n_embd_);
+    }
+
+    if (il < n_dense_lead_ || !has("ffn_gate_inp.weight")) {
+        B.ffn_gate = mat("ffn_gate.weight", n_embd_, n_ff_);
+        B.ffn_up = mat("ffn_up.weight", n_embd_, n_ff_);
+        B.ffn_down = mat("ffn_down.weight", n_ff_, n_embd_);
+        return;
+    }
+    load_moe(il);
+    B.probs_b.assign((size_t) n_expert_, 0.f);
+    if (const TensorInfo* b = tensor(il, "exp_probs_b.bias")) {
+        if (b->type != kTypeF32 || (int64_t) b->elements() != n_expert_)
+            throw std::runtime_error(b->name + " is " + shape_of(*b) + ", expected F32 [" +
+                                     std::to_string(n_expert_) + "]");
+        B.probs_b_dev = upload(b, blk(il, "exp_probs_b.bias"), n_expert_, 1, kF32);
+        home(*b).payload(*b);
+        std::memcpy(B.probs_b.data(), home(*b).data(*b), (size_t) n_expert_ * sizeof(float));
+    }
+}
+
+size_t BailingMoe3::recurrent_floats() const {
+    return (size_t) n_kda_slots_ * (size_t(3) * d_inner_ * (kConv - 1) + size_t(n_head_) * kda_dim_ * kda_dim_);
+}
+
+int BailingMoe3::widest() const {
+    return std::max({d_inner_, n_head_ * mla_k_, n_head_ * mla_v_, q_rank_, mla_k_cache_, (int) gate_rank_kda_,
+                     looped_ ? 2 * n_embd_ : n_embd_});
+}
+
+void BailingMoe3::alloc_caches() {
+    const size_t conv_n = size_t(3) * d_inner_ * (kConv - 1);
+    const size_t s_n = size_t(n_head_) * kda_dim_ * kda_dim_;
+    const size_t lat_row = (size_t) mla_k_cache_ * sizeof(uint16_t);
+    float* st = state_;
+    for (int il = 0; il < (int) blocks_.size(); ++il) {
+        Block& B = blocks_[(size_t) il];
+        if (!runs(il)) continue;
+        if (B.mla) {
+            B.lat.resize((size_t) B.n_slots, nullptr);
+            for (int p = 0; p < B.n_slots; ++p) B.lat[(size_t) p] = (uint16_t*) kv_alloc(lat_row, 1);
+        } else {
+            B.conv.resize((size_t) B.n_slots, nullptr);
+            B.s.resize((size_t) B.n_slots, nullptr);
+            for (int p = 0; p < B.n_slots; ++p) {
+                B.conv[(size_t) p] = st;
+                st += conv_n;
+                B.s[(size_t) p] = st;
+                st += s_n;
+            }
+        }
+    }
+}
+
+void BailingMoe3::assign_scratch() {
+    const size_t n = (size_t) rows_;
+    const size_t d = n * d_inner_;
+
+    // KDA scratch
+    proj_ = fbuf(3 * d);
+    qkv_ = fbuf(3 * d);
+    if (gate_rank_kda_ > 0) {
+        fa_ = fbuf(n * (size_t) gate_rank_kda_);
+        ga_ = fbuf(n * (size_t) gate_rank_kda_);
+    }
+    g1_ = fbuf(d);
+    g2_ = fbuf(d);
+    beta_ = fbuf(n * n_head_);
+    gated_ = fbuf(d);
+
+    // MLA scratch
+    if (q_rank_ > 0) {
+        q_t1_ = fbuf(n * q_rank_);
+        q_qr_ = fbuf(n * q_rank_);
+    }
+    q_all_ = fbuf(n * n_head_ * mla_k_);
+    q_nope_ = fbuf(n * n_head_ * qk_nope_);
+    q_abs_ = fbuf(n * n_head_ * kv_rank_);
+    q_mla_ = fbuf(n * n_head_ * mla_k_cache_);
+    kv_all_ = fbuf(n * mla_k_cache_);
+    kv_mla_ = fbuf(n * mla_k_cache_);
+    mla_tmp_ = fbuf((size_t) std::min<int>(rows_, kMlaSplitMaxRows) * n_head_ * kMlaSplits * (kv_rank_ + 2));
+    kqv_ = fbuf(n * n_head_ * kv_rank_);
+    vout_ = fbuf(n * n_head_ * mla_v_);
+    attn_gate_ = fbuf(n * n_head_);
+
+    // Loop scratch
+    if (has_loop()) {
+        const size_t n_core = (size_t) (core_end_ - core_start_);
+        h_prelude_ = fbuf(n * n_embd_);
+        const int n_bufs = n_passes_run_ > 2 ? 2 : 1;
+        for (int b = 0; b < n_bufs; ++b) {
+            raw_stack_[b] = fbuf(n * n_core * n_embd_);
+            key_stack_[b] = fbuf(n * n_core * n_embd_);
+        }
+        m_attn_ = fbuf(n * n_embd_);
+        m_ffn_ = fbuf(n * n_embd_);
+        loop_cat_ = fbuf(n * 2 * n_embd_);
+        loop_r_ = fbuf(n * gate_rank_);
+        loop_f_ = fbuf(n * n_embd_);
+        loop_g_ = fbuf(n * n_embd_);
+    }
+}
+
+void BailingMoe3::save_layer(int il, int64_t, uint8_t* dst) {
+    const Block& B = blocks_[(size_t) il];
+    if (B.mla) return;
+    const size_t slot_n = size_t(3) * d_inner_ * (kConv - 1) + size_t(n_head_) * kda_dim_ * kda_dim_;
+    for (int p = 0; p < B.n_slots; ++p) {
+        ck(cudaMemcpy(dst + (size_t) (B.conv[(size_t) p] - state_) * sizeof(float), B.conv[(size_t) p],
+                      slot_n * sizeof(float), cudaMemcpyDeviceToHost),
+           "save state");
+    }
+}
+
+size_t BailingMoe3::card_row_bytes() const {
+    return (size_t) n_mla_slots_ * (size_t) mla_k_cache_ * sizeof(uint16_t);
+}
+
+void BailingMoe3::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
+    if (first < 0 || n < 0 || first + n > opt_.max_context)
+        throw std::logic_error("save_rows: the rows are outside the context");
+    ck(cudaStreamSynchronize(cs(st_)), "save rows");
+    const size_t row = (size_t) mla_k_cache_ * sizeof(uint16_t);
+    const size_t at = (size_t) first, rows = (size_t) n;
+    for (const Block& B : blocks_) {
+        if (!B.mla || rows == 0) continue;
+        for (int p = 0; p < B.n_slots; ++p) {
+            ck(cudaMemcpy(dst, (const uint8_t*) B.lat[(size_t) p] + at * row, rows * row, cudaMemcpyDeviceToHost),
+               "save rows");
+            dst += rows * row;
+        }
+    }
+}
+
+void BailingMoe3::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+    if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
+        throw std::logic_error("load_rows: the rows are outside what was saved");
+    cover(first + n);
+    ck(cudaStreamSynchronize(cs(st_)), "load rows");
+    const size_t row = (size_t) mla_k_cache_ * sizeof(uint16_t);
+    const size_t at = (size_t) first, rows = (size_t) n, skip = (size_t) (first - from), all = (size_t) count;
+    for (const Block& B : blocks_) {
+        if (!B.mla || rows == 0) continue;
+        for (int p = 0; p < B.n_slots; ++p) {
+            ck(cudaMemcpy((uint8_t*) B.lat[(size_t) p] + at * row, src + skip * row, rows * row,
+                          cudaMemcpyHostToDevice),
+               "load rows");
+            src += all * row;
+        }
+    }
+}
+
+void BailingMoe3::on_loop_pass(int pass, int n) {
+    const size_t bytes = (size_t) n * n_embd_ * sizeof(float);
+    if (pass == 0) {
+        ck(cudaMemcpyAsync(h_prelude_, r_, bytes, cudaMemcpyDeviceToDevice, cs(st_)), "loop save prelude");
+        stack_prev_ = 0;
+        stack_cur_ = 0;
+    } else {
+        ck(cudaMemcpyAsync(r_, h_prelude_, bytes, cudaMemcpyDeviceToDevice, cs(st_)), "loop restore prelude");
+        stack_prev_ = (pass - 1) & (n_passes_run_ > 2 ? 1 : 0);
+        stack_cur_ = pass & (n_passes_run_ > 2 ? 1 : 0);
+    }
+}
+
+void BailingMoe3::on_loop_layer_done(int il, int pass, int n) {
+    if (pass + 1 >= n_passes_run_) return;
+    loop_store_state(r_, raw_stack_[stack_cur_], key_stack_[stack_cur_], core_end_ - core_start_, il - core_start_,
+                     n_embd_, n, kLoopNormEps, st_);
+}
+
+void BailingMoe3::apply_loop_ctrl(const Dev& down, const Dev& forget, const Dev& gain,
+                                  const float* cur, const float* msg, float* out, int n) {
+    loop_cat_rms_norm(cur, msg, loop_cat_, n_embd_, n, kLoopNormEps, st_);
+    lin(down, loop_cat_, loop_r_, n);
+    lin(forget, loop_r_, loop_f_, n);
+    lin(gain, loop_r_, loop_g_, n);
+    loop_gate_apply(cur, msg, loop_f_, loop_g_, out, (size_t) n * n_embd_, st_);
+}
+
+void BailingMoe3::kda(Block& B, int slot, int n) {
+    const size_t d = (size_t) n * d_inner_;
+    float* conv_st = B.conv[(size_t) slot];
+    float* s_st = B.s[(size_t) slot];
+
+    lin(B.wq, xn_, proj_, n, xq_);
+    lin(B.wk, xn_, proj_ + d, n, xq_);
+    lin(B.wv, xn_, proj_ + 2 * d, n, xq_);
+    kda_conv(proj_, conv_st, fp(B.conv_q), fp(B.conv_k), fp(B.conv_v), qkv_, d_inner_, n, st_,
+             snap_bits_ ? snap_at_ + (conv_st - state_) : nullptr, rec_n_, std::popcount(snap_bits_));
+
+    if (B.has_f_b) {
+        lin(B.f_a, xn_, fa_, n, xq_);
+        lin(B.f_b, fa_, g1_, n);
+    } else {
+        lin(B.f_a, xn_, g1_, n, xq_);
+    }
+    add_bias(fp(B.dt_b), g1_, d_inner_, n, st_);
+    lin(B.beta, xn_, beta_, n, xq_);
+    if (B.has_g_b) {
+        lin(B.g_a, xn_, ga_, n, xq_);
+        lin(B.g_b, ga_, g2_, n);
+    } else {
+        lin(B.g_a, xn_, g2_, n, xq_);
+    }
+    kda_step(qkv_, g1_, fp(B.a), beta_, s_st, g2_, fp(B.o_norm), gated_, kda_dim_, n_head_, n, kda_lb_, rms_eps_, st_,
+             snap_bits_ ? snap_at_ + (s_st - state_) : nullptr, rec_n_, std::popcount(snap_bits_));
+    lin(B.wo, gated_, ao_, n);
+}
+
+void BailingMoe3::mla(Block& B, int slot, int64_t pos, int n) {
+    const long long* at = recording_ ? at_ : nullptr;
+    uint16_t* lat = B.lat[(size_t) slot];
+
+    if (q_rank_ > 0) {
+        lin(B.q_a, xn_, q_t1_, n, xq_);
+        rms_norm(q_t1_, fp(B.q_a_norm), q_qr_, q_rank_, n, rms_eps_, st_);
+        lin(B.q_b, q_qr_, q_all_, n);
+    } else {
+        lin(B.wq_direct, xn_, q_all_, n, xq_);
+    }
+    // Rotate q_pe in place (interleaved pairs)
+    dsv4_rope(q_all_, q_all_, mla_k_, n_head_, qk_nope_, qk_rope_, rope_, pos, 1, n, false, 0.f, false, st_, at);
+    bailing_split_nope(q_all_, q_nope_, mla_k_, qk_nope_, n_head_ * n, st_);
+    lin(B.k_b, q_nope_, q_abs_, n, nullptr, kv_rank_);
+    bailing_concat_q(q_abs_, q_all_, q_mla_, kv_rank_, qk_nope_, qk_rope_, n_head_ * n, st_);
+
+    lin(B.kv_a, xn_, kv_all_, n, xq_);
+    // Rotate k_pe in place (interleaved pairs), RMSNorm kv prefix, store [kv, k_pe] to fp16 cache
+    dsv4_rope(kv_all_, kv_all_, mla_k_cache_, 1, kv_rank_, qk_rope_, rope_, pos, 1, n, false, 0.f, false, st_, at);
+    bailing_norm_kv_prefix(kv_all_, fp(B.kv_a_norm), kv_mla_, kv_rank_, qk_rope_, n, rms_eps_, st_);
+    if (at) store_f16_at(kv_mla_, lat, mla_k_cache_, at, n, 0, st_);
+    else store_f16(kv_mla_, lat, mla_k_cache_, pos, n, st_);
+
+    const float kq_scale = 1.f / std::sqrt((float) mla_k_);
+    mla_attend(q_mla_, lat, pos, n, mla_tmp_, kMlaSplits, kMlaSplitMaxRows, kqv_, mla_k_cache_, kv_rank_, n_head_,
+               kq_scale, st_, at);
+
+    lin(B.v_b, kqv_, vout_, n, nullptr, mla_v_);
+    if (B.attn_gate.p) {
+        lin(B.attn_gate, xn_, attn_gate_, n, xq_);
+        mul_sigmoid(vout_, attn_gate_, mla_v_, n * n_head_, 1, true, st_);
+    }
+    lin(B.wo, vout_, ao_, n);
+}
+
+void BailingMoe3::dense_ffn(Block& B, int il, int n) {
+    lin(B.ffn_gate, xn_, g_, n, xq_);
+    lin(B.ffn_up, xn_, u_, n, xq_);
+    swiglu_clamp(g_, u_, h_, n * n_ff_, clamp_shexp_[(size_t) il], st_);
+    lin(B.ffn_down, h_, fo_, n);
+}
+
+void BailingMoe3::layer_head(Layer& L, int il, int n) {
+    Block& B = blocks_[(size_t) il];
+    const int slot = (B.n_slots > 1) ? active_pass_ : 0;
+    const bool use_loop = B.has_loop_ctrl && active_pass_ > 0;
+
+    if (use_loop) {
+        loop_mix(key_stack_[stack_prev_], raw_stack_[stack_prev_], fp(B.loop_msg_query), m_attn_, m_ffn_,
+                 core_end_ - core_start_, n_embd_, n, st_);
+        apply_loop_ctrl(B.loop_attn_down, B.loop_attn_forget, B.loop_attn_gain, r_, m_attn_, cur_, n);
+        rms_norm(cur_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    } else {
+        rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    }
+    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    dbg("attn_in", il, xn_, n_embd_);
+    if (B.mla) mla(B, slot, pos_, n);
+    else kda(B, slot, n);
+    dbg("attn", il, ao_, n_embd_);
+    axpy(ao_, 1.f, r_, n * n_embd_, true, st_);
+
+    if (use_loop) {
+        apply_loop_ctrl(B.loop_ffn_down, B.loop_ffn_forget, B.loop_ffn_gain, r_, m_ffn_, cur_, n);
+        rms_norm(cur_, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    } else {
+        rms_norm(r_, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    }
+    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    dbg("ffn_in", il, xn_, n_embd_);
+    if (!L.moe) {
+        dense_ffn(B, il, n);
+        dbg("ffn", il, fo_, n_embd_);
+        axpy(fo_, 1.f, r_, n * n_embd_, true, st_);
+    } else if (!batched(L, n)) {
+        moe_router(L, n);
+    }
+}
+
+void BailingMoe3::layer_tail(Layer&, int, int n) { axpy(fo_, 1.f, r_, n * n_embd_, true, st_); }
+
+void BailingMoe3::shift_rows(ptrdiff_t by) {
+    Engine::shift_rows(by);
+    if (has_loop()) {
+        const ptrdiff_t core_stride = (ptrdiff_t) (core_end_ - core_start_) * n_embd_;
+        for (int b = 0; b < 2; ++b) {
+            if (raw_stack_[b]) raw_stack_[b] += by * core_stride;
+            if (key_stack_[b]) key_stack_[b] += by * core_stride;
+        }
+    }
+}
+
+void BailingMoe3::output_rows(int first, int rows, float* h) {
+    rms_norm(r_ + (size_t) first * n_embd_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
+}
+
+void BailingMoe3::route(int il, const float* logits, int32_t, int* ids, float* w, float* probs) const {
+    const std::vector<float>& bias = blocks_[(size_t) il].probs_b;
+    float* pick = probs + n_expert_;
+    if (gating_func_ == 2) {
+        for (int e = 0; e < n_expert_; ++e) {
+            probs[e] = 1.f / (1.f + std::exp(-logits[e]));
+            pick[e] = probs[e] + bias[(size_t) e];
+        }
+    } else {
+        float mx = logits[0];
+        for (int e = 1; e < n_expert_; ++e) mx = std::max(mx, logits[e]);
+        float s = 0.f;
+        for (int e = 0; e < n_expert_; ++e) s += probs[e] = std::exp(logits[e] - mx);
+        for (int e = 0; e < n_expert_; ++e) {
+            probs[e] /= s;
+            pick[e] = probs[e] + bias[(size_t) e];
+        }
+    }
+    float sum = 0.f;
+    for (int k = 0; k < n_used_; ++k) {
+        int best = 0;
+        for (int e = 1; e < n_expert_; ++e)
+            if (pick[e] > pick[best]) best = e;
+        pick[best] = -INFINITY;
+        ids[k] = best;
+        w[k] = probs[best];
+        sum += w[k];
+    }
+    const float denom = w_norm_ ? std::max(sum, kMinWeightSum) : 1.f;
+    for (int k = 0; k < n_used_; ++k) {
+        w[k] /= denom;
+        if (w_scale_ != 0.f) w[k] *= w_scale_;
+    }
+}
+
+bool BailingMoe3::route_card(int il, int n, int32_t* ids, float* w) {
+    const Block& B = blocks_[(size_t) il];
+    const int gate = (gating_func_ == 2) ? 1 : 0;
+    route_rows(rl_, n_expert_, n_used_, n, gate, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w, st_);
+    return true;
+}
+
+void BailingMoe3::moe_shared(const Layer& L, int il, int n) {
+    lin(L.sh_gate, xn_, g_, n, xq_);
+    lin(L.sh_up, xn_, u_, n, xq_);
+    swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+    lin(L.sh_down, h_, fo_, n);
+}
+
+}  // namespace strata::poly

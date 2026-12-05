@@ -136,10 +136,12 @@ try {
     switch ($Target) {
         "poly"     { Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata-poly", "unbiased-strata") }
         "gpu-test" {
-            Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "unbiased-strata", "poly_route_test", "poly_norm_q8_test", "poly_workers_test")
+            Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata-poly", "unbiased-strata", "poly_route_test", "poly_norm_q8_test", "poly_workers_test", "poly_bailing_test")
             Run-Checked "$BuildDir\bin\poly_route_test.exe" @()
             Run-Checked "$BuildDir\bin\poly_norm_q8_test.exe" @()
             Run-Checked "$BuildDir\bin\poly_workers_test.exe" @()
+            Run-Checked "$BuildDir\bin\poly_bailing_test.exe" @()
+            Run-Checked python @("tools\test_bailingmoe3_parity.py", "$BuildDir\bin\strata-poly.exe")
         }
         "inkling"  { Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata-ik2", "unbiased-strata") }
         "build"    { Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata", "strata-poly", "strata-dsv41", "strata_kq", "unbiased-strata") }

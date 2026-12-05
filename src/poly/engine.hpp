@@ -90,6 +90,7 @@ struct Options {
                                   ///< empty, or one device: the current card alone
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
+    int loop_count = 0;           ///< looped architectures (bailingmoe3_loop): override loop.count (0 = use file's)
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -418,6 +419,15 @@ protected:
     /// The other names of a tensor or a metadata key in the files of this architecture, or null.
     virtual const Names* tensor_alias(const char* name) const { (void) name; return nullptr; }
     virtual const Names* meta_alias(const char* key) const { (void) key; return nullptr; }
+    /// Looped-depth architectures (e.g. bailingmoe3_loop): core layers [loop_start(), loop_end()) run loop_passes()
+    /// times per token batch, sharing physical expert weights while keeping isolated per-pass attention/recurrent state.
+    virtual bool has_loop() const { return false; }
+    virtual int loop_start() const { return 0; }
+    virtual int loop_end() const { return 0; }
+    virtual int loop_passes() const { return 1; }
+    virtual void set_loop_pass(int pass) { (void) pass; }
+    virtual void on_loop_pass(int pass, int n) { (void) pass, (void) n; }
+    virtual void on_loop_layer_done(int il, int pass, int n) { (void) il, (void) pass, (void) n; }
 
     // ---- what it builds on ----
     /// Whether layer il is this engine's: one of [lo_, hi_), or the draft block on the card that ends the model.

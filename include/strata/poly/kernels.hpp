@@ -309,4 +309,39 @@ void dsv4_attend(const float* q, const uint16_t* raw, int ring, int window, cons
 /// y[g][t] = x[t][g] for `rows` tokens of `groups` groups of n values; with back, y[t][g] = x[g][t].
 void permute_groups(const float* x, float* y, int n, int groups, int rows, bool back, void* stream);
 
+// ---- BailingMoE3 (Ling-3.0-tiny) & looped-depth cross-pass adapter (bailingmoe3 / bailingmoe3_loop) ----
+
+/// Copies the leading `nope_dim` values of each of `n_heads_total` heads of stride `head_dim` into contiguous `out`.
+void bailing_split_nope(const float* q_all, float* q_nope, int head_dim, int nope_dim, int n_heads_total, void* stream);
+/// Concatenates `q_abs` [n_heads_total, kv_rank] and the trailing `rope_dim` slice of `q_all` [n_heads_total, nope_dim + rope_dim]
+/// into `q_mla` [n_heads_total, kv_rank + rope_dim].
+void bailing_concat_q(const float* q_abs, const float* q_all, float* q_mla, int kv_rank, int nope_dim, int rope_dim,
+                      int n_heads_total, void* stream);
+/// RMS-norms the first `kv_rank` values of each row of `kv_all` [rows, kv_rank + rope_dim] with `norm_w` (`eps`),
+/// and copies the trailing `rope_dim` values verbatim into `kv_mla` [rows, kv_rank + rope_dim].
+void bailing_norm_kv_prefix(const float* kv_all, const float* norm_w, float* kv_mla, int kv_rank, int rope_dim,
+                            int rows, float eps, void* stream);
+/// Dense causal MLA over fp16 cache `lat` [max_context, k_dim] where `v_dim <= k_dim` (first `v_dim` values of each
+/// cache row are the value latent).  q: [rows, n_head, k_dim], out: [rows, n_head, v_dim].
+/// When `rows <= split_max_rows` and `splits > 1`, splits keys across `splits` blocks using `tmp`
+/// (`splits * rows * n_head * (v_dim + 2)` floats); otherwise runs single-pass online softmax per (head, token).
+/// With `at`, token `t` attends rows `0 .. (*at + t)` so the launch can be captured in a CUDA graph.
+void mla_attend(const float* q, const uint16_t* lat, int64_t pos, int rows, float* tmp, int splits, int split_max_rows,
+                float* out, int k_dim, int v_dim, int n_head, float scale, void* stream,
+                const long long* at = nullptr);
+/// Stores layer output `r` [rows, n_embd] into `raw_stack[tok, core_idx]` and its weightless RMSNorm (`eps`)
+/// into `key_stack[tok, core_idx]`, where both stacks have layout [rows, n_core, n_embd].
+void loop_store_state(const float* r, float* raw_stack, float* key_stack, int n_core, int core_idx, int n_embd,
+                      int rows, float eps, void* stream);
+/// Cross-pass depth-attention message reader: computes softmax(dot(key_stack[tok, c], msg_query[ch]) / sqrt(n_embd))
+/// over c in [0, n_core) for ch in {0=attn, 1=ffn}, writing weighted sums of raw_stack into m_attn and m_ffn.
+void loop_mix(const float* key_stack, const float* raw_stack, const float* msg_query, float* m_attn, float* m_ffn,
+              int n_core, int n_embd, int rows, void* stream);
+/// Builds [rms_norm_no_weight(cur, eps), rms_norm_no_weight(msg, eps)] per token into `cat_out` [rows, 2 * n_embd].
+void loop_cat_rms_norm(const float* cur, const float* msg, float* cat_out, int n_embd, int rows, float eps,
+                       void* stream);
+/// Applies cross-pass gate: out[i] = cur[i] - tanh(forget[i]) * cur[i] + tanh(gain[i]) * msg[i].
+void loop_gate_apply(const float* cur, const float* msg, const float* forget, const float* gain, float* out,
+                     size_t n, void* stream);
+
 }  // namespace strata::poly
