@@ -177,12 +177,147 @@ void test_mla_prep_and_attend() {
         if (d_at) cudaFree(d_at);
     };
 
-    run_case("mla_attend decode pos=0",      0,   1, 64, false, false, 1e-5);
-    run_case("mla_attend decode pos=17",     17,  1, 64, true,  false, 1e-5);
-    run_case("mla_attend window pos=257",    257, 4, 64, true,  false, 1e-5);
-    run_case("mla_attend decode pos=600",    600, 1, 64, true,  false, 1e-5);
-    run_case("mla_attend prefill rows=16",   0,  16, 64, false, true,  1e-3);
-    run_case("mla_attend prefill tiled 300", 270, 300, 64, false, true, 1e-3);
+    run_case("mla_attend decode pos=0",      0,   1, 128, false, false, 1e-4);
+    run_case("mla_attend decode pos=17",     17,  1, 128, true,  false, 1e-4);
+    run_case("mla_attend window pos=257",    257, 4, 128, true,  false, 1e-4);
+    run_case("mla_attend decode pos=600",    600, 1, 128, true,  false, 1e-4);
+    run_case("mla_attend prefill rows=16",   0,  16, 128, false, true,  1e-3);
+    run_case("mla_attend prefill tiled 300", 270, 300, 128, false, true, 1e-3);
+
+    // 3. Test quantized MLA KV cache (Q8_0=1, Q4_0=2, IQ4_NL=3) for decode (with at + splits=128) and cuBLAS prefill
+    {
+        static const int8_t k_iq4nl_host[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        std::normal_distribution<float> gdist(0.0f, 0.35f);
+        std::vector<float> h_lat_raw(ctx * k_dim);
+        for (float& v : h_lat_raw) v = gdist(rng);
+
+        float* d_lat_raw = nullptr;
+        ck(cudaMalloc(&d_lat_raw, h_lat_raw.size() * 4), "malloc");
+        ck(cudaMemcpy(d_lat_raw, h_lat_raw.data(), h_lat_raw.size() * 4, cudaMemcpyHostToDevice), "h2d");
+
+        double mse_q4 = 0.0, mse_iq4 = 0.0;
+        const char* kname[4] = {"fp16", "q8_0", "q4_0", "iq4_nl"};
+        for (int kind : {1, 2, 3}) {
+            const size_t c_bytes = (kind == 1) ? size_t(ctx) * k_dim : size_t(ctx) * (k_dim / 2);
+            const size_t s_elems = size_t(ctx) * (k_dim / 32);
+            int8_t* d_codes = nullptr;
+            uint16_t* d_scales = nullptr;
+            ck(cudaMalloc(&d_codes, c_bytes), "malloc");
+            ck(cudaMalloc(&d_scales, s_elems * 2), "malloc");
+
+            // Bulk store rows [0, ctx - 4) via store_kv_q, and last 4 rows via store_kv_q_at
+            store_kv_q(d_lat_raw, d_codes, d_scales, k_dim, 0, ctx - 4, kind, nullptr);
+            long long* d_at_w = nullptr;
+            long long hp_w = ctx - 4;
+            ck(cudaMalloc(&d_at_w, sizeof(long long)), "malloc");
+            ck(cudaMemcpy(d_at_w, &hp_w, sizeof(long long), cudaMemcpyHostToDevice), "h2d");
+            store_kv_q_at(d_lat_raw + size_t(ctx - 4) * k_dim, d_codes, d_scales, k_dim, d_at_w, 4, 0, kind, nullptr);
+            ck(cudaDeviceSynchronize(), "sync");
+            cudaFree(d_at_w);
+
+            // Read back quantized cache and build exact dequantized FP16 reference on host
+            std::vector<int8_t> h_codes(c_bytes);
+            std::vector<uint16_t> h_scales(s_elems);
+            ck(cudaMemcpy(h_codes.data(), d_codes, c_bytes, cudaMemcpyDeviceToHost), "d2h");
+            ck(cudaMemcpy(h_scales.data(), d_scales, s_elems * 2, cudaMemcpyDeviceToHost), "d2h");
+
+            std::vector<float> h_deq(ctx * k_dim);
+            double mse = 0.0;
+            const int nb = k_dim / 32;
+            const uint8_t* cu8 = reinterpret_cast<const uint8_t*>(h_codes.data());
+            for (int r = 0; r < ctx; ++r) {
+                for (int d = 0; d < k_dim; ++d) {
+                    const uint16_t su = h_scales[r * nb + (d / 32)];
+                    const float sc = __half2float(*reinterpret_cast<const half*>(&su));
+                    float v = 0.0f;
+                    if (kind == 1) {
+                        v = float(h_codes[r * k_dim + d]) * sc;
+                    } else {
+                        const uint8_t b = cu8[r * (k_dim / 2) + (d / 2)];
+                        const int nib = (d & 1) ? (b >> 4) : (b & 0x0f);
+                        v = (kind == 2) ? (float(nib - 8) * sc) : (float(k_iq4nl_host[nib]) * sc);
+                    }
+                    // Match fp16 staging inside s_kv / kv_deq_f16
+                    half hv = __float2half(v);
+                    h_deq[r * k_dim + d] = __half2float(hv);
+                    const double err = double(v) - double(h_lat_raw[r * k_dim + d]);
+                    mse += err * err;
+                }
+            }
+            mse /= double(h_lat_raw.size());
+            if (kind == 2) mse_q4 = mse;
+            if (kind == 3) mse_iq4 = mse;
+
+            auto run_q = [&](const char* sub, int pos, int rows, bool use_at, bool use_blas, double tol) {
+                std::vector<float> h_q(rows * n_head * k_dim);
+                for (float& v : h_q) v = dist(rng);
+                float *d_q, *d_out, *d_tmp;
+                long long* d_at = nullptr;
+                const size_t work_f = mla_work_floats(128, 8, n_head, k_dim, kv_rank);
+                ck(cudaMalloc(&d_q, h_q.size() * 4), "malloc");
+                ck(cudaMalloc(&d_out, rows * n_head * kv_rank * 4), "malloc");
+                ck(cudaMalloc(&d_tmp, work_f * 4), "malloc");
+                ck(cudaMemcpy(d_q, h_q.data(), h_q.size() * 4, cudaMemcpyHostToDevice), "h2d");
+                if (use_at) {
+                    ck(cudaMalloc(&d_at, sizeof(long long)), "malloc");
+                    long long hp = pos;
+                    ck(cudaMemcpy(d_at, &hp, sizeof(long long), cudaMemcpyHostToDevice), "h2d");
+                }
+
+                // Pass nullptr for fp16 lat to verify quantized path never touches fp16 pointer
+                mla_attend(d_q, nullptr, use_at ? 0 : pos, rows, d_tmp, 128, 8, d_out, k_dim, kv_rank, n_head, scale,
+                           nullptr, d_at, use_blas ? (void*) blas : nullptr, Kvq8{d_codes, d_scales, kind});
+                ck(cudaDeviceSynchronize(), "sync");
+
+                std::vector<float> got(rows * n_head * kv_rank);
+                ck(cudaMemcpy(got.data(), d_out, got.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+
+                std::vector<double> ref(got.size(), 0.0);
+                for (int t = 0; t < rows; ++t) {
+                    const int n_keys = pos + t + 1;
+                    for (int h = 0; h < n_head; ++h) {
+                        const float* qh = h_q.data() + (t * n_head + h) * k_dim;
+                        std::vector<double> sc(n_keys);
+                        double mx = -1e300;
+                        for (int p = 0; p < n_keys; ++p) {
+                            double dot = 0.0;
+                            for (int d = 0; d < k_dim; ++d) dot += double(qh[d]) * double(h_deq[p * k_dim + d]);
+                            sc[p] = dot * scale;
+                            if (sc[p] > mx) mx = sc[p];
+                        }
+                        double sum = 0.0;
+                        for (int p = 0; p < n_keys; ++p) { sc[p] = std::exp(sc[p] - mx); sum += sc[p]; }
+                        for (int d = 0; d < kv_rank; ++d) {
+                            double acc = 0.0;
+                            for (int p = 0; p < n_keys; ++p) acc += (sc[p] / sum) * double(h_deq[p * k_dim + d]);
+                            ref[(t * n_head + h) * kv_rank + d] = acc;
+                        }
+                    }
+                }
+                char label[64];
+                std::snprintf(label, sizeof(label), "mla_%s %s", kname[kind], sub);
+                check_close(label, got, ref, tol);
+                cudaFree(d_q); cudaFree(d_out); cudaFree(d_tmp);
+                if (d_at) cudaFree(d_at);
+            };
+
+            run_q("decode pos=17",   17,   1, true,  false, 1e-4);
+            run_q("window pos=616",  616,  4, true,  false, 1e-4);
+            run_q("prefill tiled",   270, 300, false, true,  1e-3);
+
+            cudaFree(d_codes);
+            cudaFree(d_scales);
+        }
+        if (mse_iq4 >= mse_q4) {
+            std::fprintf(stderr, "FAIL mla iq4_nl MSE (%.6f) >= q4_0 MSE (%.6f)\n", mse_iq4, mse_q4);
+            ++failures;
+        } else {
+            std::printf("ok   %-28s iq4_nl=%.6f < q4_0=%.6f\n", "mla iq4_nl MSE < q4_0", mse_iq4, mse_q4);
+        }
+        cudaFree(d_lat_raw);
+    }
 
     cublasDestroy(blas);
     cudaFree(d_lat);

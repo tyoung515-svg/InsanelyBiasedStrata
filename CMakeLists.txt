@@ -2152,7 +2152,8 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                                    ${_strata_gpu_include_directories})
   target_link_libraries(poly_dsv4_test PRIVATE ${_strata_gpu_runtime_target})
   # BailingMoE3 MLA + loop adapter kernels against double-precision host reference (GPU, synthetic, no model)
-  add_executable(poly_bailing_test src/poly/bailing_test.cu src/poly/kernels_bailing.cu src/poly/kernels_dsv4.cu)
+  add_executable(poly_bailing_test src/poly/bailing_test.cu src/poly/kernels_bailing.cu src/poly/kernels_dsv4.cu
+                                   src/poly/kernels.cu)
   target_include_directories(poly_bailing_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${_strata_gpu_include_directories})
   target_link_libraries(poly_bailing_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})

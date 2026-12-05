@@ -9,7 +9,7 @@ A fork of [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) (which 
   - **Looped-depth (`qwen4exp_loop`):** runs core layers `[12, 28)` twice (`T=2`, 56 virtual layers) with isolated per-pass GDN/QSA caches, normalized-summary cross-pass depth attention (`loop_mix`), and rank-64 forget/gain gates.
   - **4-stream MTP speculative drafting (`--draft-model`):** runs `blk.40` (e.g., `mtp-Qwen4-35B-A3B-Q8_0.gguf`) 100% on GPU inside a **single CUDA graph launch**.
   - **Native Qwen4 Vision (`--mmproj`):** supports `qwen3vl_merger` (`mmproj-F16.gguf`) with 3D IMRoPE axes and `<|image_pad|>` PLE handling, encoded on CPU (0 VRAM) with a 64-image row cache.
-  - **Quantized KV cache (`--kv fp16|q8_0|q4_0|iq4_nl`):** native dense + QSA sparse + cuBLAS prefill + save/load support for `q8_0` (~1.9× less KV VRAM), `q4_0` (~3.6× less KV VRAM), and Gaussian-optimal `iq4_nl` (~3.6× less KV VRAM) on `qwen4exp`, `qwen4exp_loop`, and `qwen35moe`.
+  - **Quantized KV cache (`--kv fp16|q8_0|q4_0|iq4_nl`):** native dense + QSA sparse + MLA latent + cuBLAS prefill + save/load support for `q8_0` (~1.9× less KV VRAM), `q4_0` (~3.6× less KV VRAM), and Gaussian-optimal `iq4_nl` (~3.6× less KV VRAM) on `qwen4exp`, `qwen4exp_loop`, `qwen35moe`, `bailingmoe3`, and `bailingmoe3_loop`.
 - **Per-layer GPU MoE (`moe_card`) + Contiguous Segment CUDA Graphs (`engine.cpp`)**:
   - Removes the all-or-nothing `all_cached()` gate so every layer whose routed experts fit in VRAM runs GPU-only routing + `native_mmvq_ids` with zero host syncs, even when a few prelude layers spill to CPU (`follow()` protects full-VRAM layers from eviction).
   - Fuses any contiguous run of full-VRAM layers (e.g., 54 consecutive virtual layers on En-Sane 35B, including both looped core passes) into **one single `cudaGraphLaunch()`**.
@@ -18,9 +18,9 @@ A fork of [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) (which 
   - Leading dense FFN + DeepSeek-V3/BailingMoE3 grouped top-k MoE routing (`expert_group_count` / `expert_group_used_count`) + shared expert, with shared VRAM expert slots across loop passes.
   - Isolated per-pass KDA and MLA caches with FP32 cross-pass depth-attention (`loop_mix`) and rank-*r* forget/gain gates (`loop_cat_rms_norm`, `loop_gate_apply`), plus `--loop-count N` / `STRATA_LOOP_COUNT` / `LLAMA_LOOP_COUNT` ablation override.
   - Whole-model CUDA graph capture for both `n = 1` decode and `--window` speculative n-gram lookup decode.
-- **Fast MLA Attention**:
-  - Prefill: tiled cuBLAS FP16 Tensor-Core GEMMs with FP32 accumulation (`CUBLAS_COMPUTE_32F`) and fused online softmax.
-  - Decode / Speculative Window: shared-KV multi-head split-KV kernel (16 warps/block, 128-bit `uint4` cooperative KV staging, warp-level reductions, zero per-key `__syncthreads()`).
+- **Fast Tensor-Core MLA Attention (`kernels_bailing.cu`)**:
+  - Prefill: tiled cuBLAS FP16 Tensor-Core GEMMs with FP32 accumulation (`CUBLAS_COMPUTE_32F`), fused online softmax, and on-the-fly tile dequantization for quantized MLA caches (`q8_0`, `q4_0`, `iq4_nl`).
+  - Decode / Speculative Window: **`sm_80+` Tensor-Core (`mma.sync.aligned.m16n8k16.f32.f16.f16.f32`) split-KV MLA kernel** (8 warps/block, 128 splits, vectorized 128-bit `uint4` KV staging, shared-memory `IQ4_NL` LUT with zero constant-cache serialization, 1-step 256-thread softmax, empty-split fast exit; portable scalar fallback for `sm_75`). Keeps LingLoop-8B above **103–106 tok/s even at 120K context** (`1.82×–2.09×` faster than scalar MLA).
 - **Bailing V3 Tool-Calling Chat Template (`tools/bailing_v3.jinja`)**: fixes post-tool-call thinking when OpenAI-compatible clients omit `reasoning_content` on previous assistant tool turns.
 
 ### Quick Start (Windows + CUDA)
@@ -58,7 +58,7 @@ Serve a **`bailingmoe3` / `bailingmoe3_loop`** GGUF:
   --alias lingloop-8b-loopud-q6-v2 --host 127.0.0.1 --port 8099 `
   --jinja --chat-template-file tools\bailing_v3.jinja `
   -- --model path\to\WebBrain-LingLoop-8B-A1.3B-LoopUD-Q6_v2.gguf `
-     --max-context 131072 --conversation-cache-mib 2048
+     --kv q8_0 --max-context 131072 --conversation-cache-mib 2048
 ```
 
 ### Measured Throughput (RTX 4070 Ti SUPER 16 GB, 100% lossless / no `--tail-skip`)
@@ -79,17 +79,16 @@ Serve a **`bailingmoe3` / `bailingmoe3_loop`** GGUF:
 | `iq4_nl` (`iq4nl`) | 18 B | ~0.28× (~3.6× smaller) | PASS | 1,006 tok/s | 79.8 tok/s | Same 4-bit footprint as `q4_0` with ~14% lower MSE (`0.00642` vs `0.00744`) via Gaussian-optimal centroids |
 | `q4_0` (`q4`) | 18 B | ~0.28× (~3.6× smaller) | PASS | 1,025 tok/s | 82.9 tok/s | Maximum KV compression & fastest 4-bit store |
 
-#### `WebBrain-LingLoop-8B-A1.3B-LoopUD-Q6_v2.gguf` (`bailingmoe3_loop`, `T=2` / 40 effective layers)
+#### `WebBrain-LingLoop-8B-A1.3B-LoopUD-Q6_v2.gguf` (`bailingmoe3_loop`, `T=2` / 40 effective layers, `--max-context 131072 --kv-whole`, pure `--window 1` decode)
 
-| Context | Prefill (`tok/s`) | Pure Decode `--window 1` | Speculative Lookup `--window 8` |
-|---:|---:|---:|---:|
-| 1,024 | 3,975 | 130.9 tok/s | — |
-| 4,096 | 5,380 | 128.6 tok/s | — |
-| 12,288 | 4,644 | 117.4 tok/s | 176.5 tok/s |
-| 32,768 | 2,817 | 101.0 tok/s | 145.1 tok/s |
-| 65,536 | 1,840 | 80.0 tok/s | — |
+| KV Format | 128K VRAM Used (Free) | Short (`50p`) | 32K NIAH (`32.4K`) | 64K NIAH (`64.7K`) | 120K NIAH (`121.3K`) | 32K / 64K / 120K Prefill |
+|---|---:|---:|---:|---:|---:|---:|
+| **`fp16`** (default) | 8,565 MiB (7,155 MiB) | 132.0 tok/s | **123.2 tok/s** (PASS) | **117.6 tok/s** (PASS) | **103.5 tok/s** (PASS) | 3,176 / 2,058 / 1,246 tok/s |
+| **`q8_0`** (`q8`) | 7,902 MiB (**-660 MiB**) | 131.6 tok/s | **122.9 tok/s** (PASS) | **116.8 tok/s** (PASS) | **106.1 tok/s** (PASS) | 3,013 / 1,886 / 1,151 tok/s |
+| **`iq4_nl`** (`iq4nl`) | 7,543 MiB (**-1,020 MiB**) | 133.5 tok/s | **122.5 tok/s** (PASS) | **118.6 tok/s** (PASS) | **104.8 tok/s** (PASS) | 3,065 / 1,906 / 1,124 tok/s |
+| **`q4_0`** (`q4`) | 7,565 MiB (**-1,020 MiB**) | 131.9 tok/s | **121.8 tok/s** (PASS) | **115.6 tok/s** (PASS) | **104.8 tok/s** (PASS) | 2,900 / 1,834 / 1,133 tok/s |
 
-*(100% of routed experts — 2,944 / 2,944 — stay in VRAM with ~7.8 GiB still free at 64k context.)*
+*(100% of routed experts — 2,944 / 2,944 — stay in VRAM; previous scalar MLA decode was 100.1 / 80.6 / 56.8 tok/s at 32K / 64K / 120K in FP16. Adding `--window 8` speculative n-gram lookup reaches 145–176+ tok/s on repeated spans.)*
 
 ---
 

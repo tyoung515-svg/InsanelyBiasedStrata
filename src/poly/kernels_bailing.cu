@@ -19,10 +19,15 @@ constexpr int WARP = 32;
 constexpr int MLA_THREADS = 256;
 constexpr int MLA_MAX_ELEMS = 4;  // up to 1024 k_dim / v_dim per head (4 * 256)
 constexpr int MLA_DEC_WARPS = 16; // 16 warps = 512 threads: all 16 MLA heads share each KV tile load
-constexpr int MLA_DEC_BK = 8;     // 8 KV rows staged into shared memory per cooperative load
+constexpr int MLA_DEC_BK = 16;    // 16 KV rows staged into shared memory per cooperative load
 constexpr int MLA_PREFILL_Q = 256;
 constexpr int MLA_PREFILL_K = 256;
 constexpr int LOOP_MAX_CORE = 128;
+
+// ggml IQ4_NL non-linear 4-bit centroid lookup table (exact match to ggml kvalues_iq4nl).
+__device__ __constant__ static const int8_t k_bailing_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
 
 cudaStream_t cs(void* s) { return (cudaStream_t) s; }
 int grid(size_t n, int b) { return (int) ((n + (size_t) b - 1) / (size_t) b); }
@@ -111,12 +116,408 @@ __global__ void norm_kv_prefix_kernel(const float* __restrict__ kv_all, const fl
     for (int i = threadIdx.x; i < rope_dim; i += blockDim.x) dst[kv_rank + i] = src[kv_rank + i];
 }
 
-// Shared-KV multi-head split-KV MLA decode/window kernel:
+__device__ __forceinline__ float halfwarp_sum(float x) {
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffff, x, o, 16);
+    return x;
+}
+
+__device__ __forceinline__ float halfwarp_max(float x) {
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, o, 16));
+    return x;
+}
+
+__device__ __forceinline__ uint4 pack_h2_x4(half2 h0, half2 h1, half2 h2, half2 h3) {
+    uint4 v;
+    v.x = *reinterpret_cast<const uint32_t*>(&h0);
+    v.y = *reinterpret_cast<const uint32_t*>(&h1);
+    v.z = *reinterpret_cast<const uint32_t*>(&h2);
+    v.w = *reinterpret_cast<const uint32_t*>(&h3);
+    return v;
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f32_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#else
+    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+    d0 = c0; d1 = c1; d2 = c2; d3 = c3;
+#endif
+}
+
+// Vectorized 8-element cooperative KV tile dequantization into shared memory `s_kv` (128-bit uint4 stores).
+// Uses shared-memory `s_iq4nl[16]` for IQ4_NL so divergent nibbles never serialize the constant cache.
+template <int QFMT, int BLOCK_THREADS>
+__device__ __forceinline__ void stage_kv_tile_vec8(
+    half* __restrict__ s_kv,
+    const uint16_t* __restrict__ lat,
+    const int8_t* __restrict__ lat_codes,
+    const uint16_t* __restrict__ lat_scales,
+    const float* __restrict__ s_iq4nl,
+    long long p_tile, int tile_n, int k_dim, int k_stride) {
+    const int vec_per_row = k_dim >> 3;
+    const int vec_stride = k_stride >> 3;
+    const int total_vec = tile_n * vec_per_row;
+    uint4* dst4 = reinterpret_cast<uint4*>(s_kv);
+
+    if constexpr (QFMT == 0) {
+        const bool use_vec4 = ((k_dim & 7) == 0) && ((reinterpret_cast<uintptr_t>(lat) & 15) == 0);
+        if (use_vec4) {
+            const uint4* src4 = reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(lat) + size_t(p_tile) * k_dim);
+            for (int i = threadIdx.x; i < total_vec; i += BLOCK_THREADS) {
+                const int r = i / vec_per_row;
+                const int c = i % vec_per_row;
+                dst4[r * vec_stride + c] = src4[r * vec_per_row + c];
+            }
+        } else {
+            const int k_dim2 = k_dim >> 1;
+            const int k_stride2 = k_stride >> 1;
+            const int total_h2 = tile_n * k_dim2;
+            const half2* src2 = reinterpret_cast<const half2*>(reinterpret_cast<const half*>(lat) + size_t(p_tile) * k_dim);
+            half2* dst2 = reinterpret_cast<half2*>(s_kv);
+            for (int i = threadIdx.x; i < total_h2; i += BLOCK_THREADS) {
+                const int r = i / k_dim2;
+                const int c = i % k_dim2;
+                dst2[r * k_stride2 + c] = src2[r * k_dim2 + c];
+            }
+        }
+    } else if constexpr (QFMT == 1) {
+        const int nb = k_dim >> 5;
+        for (int i = threadIdx.x; i < total_vec; i += BLOCK_THREADS) {
+            const int r = i / vec_per_row;
+            const int c = i % vec_per_row;
+            const size_t row_idx = size_t(p_tile + r);
+            const float d = __half2float(__ushort_as_half(lat_scales[row_idx * nb + (c >> 2)]));
+            const uint2 raw = reinterpret_cast<const uint2*>(lat_codes + row_idx * k_dim)[c];
+            const half2 h0 = __floats2half2_rn(float(int8_t(raw.x & 0xffu)) * d, float(int8_t((raw.x >> 8) & 0xffu)) * d);
+            const half2 h1 = __floats2half2_rn(float(int8_t((raw.x >> 16) & 0xffu)) * d, float(int8_t(raw.x >> 24)) * d);
+            const half2 h2 = __floats2half2_rn(float(int8_t(raw.y & 0xffu)) * d, float(int8_t((raw.y >> 8) & 0xffu)) * d);
+            const half2 h3 = __floats2half2_rn(float(int8_t((raw.y >> 16) & 0xffu)) * d, float(int8_t(raw.y >> 24)) * d);
+            dst4[r * vec_stride + c] = pack_h2_x4(h0, h1, h2, h3);
+        }
+    } else {
+        const int nb = k_dim >> 5;
+        const uint8_t* codes_u8 = reinterpret_cast<const uint8_t*>(lat_codes);
+        const int row_bytes = k_dim >> 1;
+        for (int i = threadIdx.x; i < total_vec; i += BLOCK_THREADS) {
+            const int r = i / vec_per_row;
+            const int c = i % vec_per_row;
+            const size_t row_idx = size_t(p_tile + r);
+            const float d = __half2float(__ushort_as_half(lat_scales[row_idx * nb + (c >> 2)]));
+            const uint32_t raw = reinterpret_cast<const uint32_t*>(codes_u8 + row_idx * row_bytes)[c];
+            half2 h0, h1, h2, h3;
+            if constexpr (QFMT == 2) {
+                h0 = __floats2half2_rn(float(int(raw & 0xfu) - 8) * d, float(int((raw >> 4) & 0xfu) - 8) * d);
+                h1 = __floats2half2_rn(float(int((raw >> 8) & 0xfu) - 8) * d, float(int((raw >> 12) & 0xfu) - 8) * d);
+                h2 = __floats2half2_rn(float(int((raw >> 16) & 0xfu) - 8) * d, float(int((raw >> 20) & 0xfu) - 8) * d);
+                h3 = __floats2half2_rn(float(int((raw >> 24) & 0xfu) - 8) * d, float(int(raw >> 28) - 8) * d);
+            } else {
+                h0 = __floats2half2_rn(s_iq4nl[raw & 0xfu] * d, s_iq4nl[(raw >> 4) & 0xfu] * d);
+                h1 = __floats2half2_rn(s_iq4nl[(raw >> 8) & 0xfu] * d, s_iq4nl[(raw >> 12) & 0xfu] * d);
+                h2 = __floats2half2_rn(s_iq4nl[(raw >> 16) & 0xfu] * d, s_iq4nl[(raw >> 20) & 0xfu] * d);
+                h3 = __floats2half2_rn(s_iq4nl[(raw >> 24) & 0xfu] * d, s_iq4nl[raw >> 28] * d);
+            }
+            dst4[r * vec_stride + c] = pack_h2_x4(h0, h1, h2, h3);
+        }
+    }
+}
+
+// Tensor-Core (sm_80+ mma.sync m16n8k16 f16->f32) split-KV MLA decode/window kernel:
+// 8 warps (256 threads) per block handle 16 query heads of one token across one KV split (BK = 16 keys/tile).
+// QK uses all 8 warps (4 K-splits x 2 N-tiles); softmax uses all 256 threads (16 heads x 16 keys in 1 step);
+// PV uses all 8 warps (each warp owns v_dim / 8 columns = up to 8 m16n8 tiles in FP32 registers).
+constexpr int MLA_TC_THREADS = 256;
+constexpr int MLA_TC_BK = 16;
+
+template <int MAX_V_NTILES, int QFMT>
+__global__ void __launch_bounds__(MLA_TC_THREADS, 2)
+mla_decode_tc_kernel(const float* __restrict__ q,
+                     const uint16_t* __restrict__ lat,
+                     const int8_t* __restrict__ lat_codes,
+                     const uint16_t* __restrict__ lat_scales,
+                     long long pos, const long long* __restrict__ at,
+                     float* __restrict__ out_or_tmp, int splits,
+                     int k_dim, int v_dim, int k_stride, int n_head, int rows, float scale) {
+    extern __shared__ uint8_t smem_u8[];
+    const size_t q_bytes = size_t(16) * size_t(k_stride) * sizeof(half);
+    half* s_q = reinterpret_cast<half*>(smem_u8);
+    half* s_kv = reinterpret_cast<half*>(smem_u8 + q_bytes);
+    float* s_qk_part = reinterpret_cast<float*>(smem_u8 + 2 * q_bytes);  // [4][16][16] = 4096 B
+    half* s_p = reinterpret_cast<half*>(s_qk_part + 1024);               // [16][16]    = 512 B
+    float* s_m = reinterpret_cast<float*>(s_p + 256);                    // [16]
+    float* s_l = s_m + 16;                                               // [16]
+    float* s_alpha = s_l + 16;                                           // [16]
+    float* s_iq4nl = s_alpha + 16;                                       // [16]
+
+    const int s_id = blockIdx.x;
+    const int groups_per_tok = n_head >> 4;
+    const int tok = blockIdx.y / groups_per_tok;
+    const int head_base = (blockIdx.y % groups_per_tok) << 4;
+    const int q_base = tok * n_head + head_base;
+
+    const long long base_pos = at ? *at : pos;
+    const long long n_keys_block = base_pos + rows;
+    const long long n_keys_q = base_pos + tok + 1;
+
+    const long long chunk = (n_keys_block + splits - 1) / splits;
+    const long long p_lo = chunk * s_id;
+    const long long p_hi = p_lo + chunk < n_keys_block ? p_lo + chunk : n_keys_block;
+
+    // Fast exit for empty splits (short contexts where splits > n_keys_block).
+    if (p_lo >= p_hi || p_lo >= n_keys_q) {
+        if (splits == 1) {
+            const int total = 16 * v_dim;
+            float* dst = out_or_tmp + size_t(q_base) * v_dim;
+            for (int i = threadIdx.x; i < total; i += MLA_TC_THREADS) dst[i] = 0.0f;
+        } else if (threadIdx.x < 16) {
+            const size_t stride = size_t(v_dim + 2);
+            float* dst = out_or_tmp + (size_t(q_base + threadIdx.x) * splits + s_id) * stride;
+            dst[v_dim] = -CUDART_INF_F;
+            dst[v_dim + 1] = 0.0f;
+        }
+        return;
+    }
+
+    // Initialize softmax state & IQ4_NL shared lookup table, and stage Q[16, k_dim] -> fp16 s_q.
+    if (threadIdx.x < 16) {
+        s_m[threadIdx.x] = -CUDART_INF_F;
+        s_l[threadIdx.x] = 0.0f;
+        s_alpha[threadIdx.x] = 1.0f;
+        if constexpr (QFMT == 3) s_iq4nl[threadIdx.x] = float(k_bailing_iq4nl[threadIdx.x]);
+    }
+    const int k_dim2 = k_dim >> 1;
+    const int k_stride2 = k_stride >> 1;
+    const float* q_src = q + size_t(q_base) * k_dim;
+    half2* sq2 = reinterpret_cast<half2*>(s_q);
+    for (int i = threadIdx.x; i < 16 * k_dim2; i += MLA_TC_THREADS) {
+        const int h = i / k_dim2;
+        const int c = i % k_dim2;
+        sq2[h * k_stride2 + c] = __floats2half2_rn(q_src[h * k_dim + 2 * c], q_src[h * k_dim + 2 * c + 1]);
+    }
+    __syncthreads();
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;    // 0..7
+    const int tid4 = lane & 3;    // 0..3
+    const int kw = warp_id >> 1;  // 0..3 (K-split for QK)
+    const int nw = warp_id & 1;   // 0..1 (N-tile for QK: keys 0..7 or 8..15)
+    const int k_tiles = k_dim >> 4;
+    const int v_cols_per_warp = v_dim >> 3;
+    const int v_ntiles = v_cols_per_warp >> 3;  // n8 tiles owned by this warp
+    const int v_warp_col = warp_id * v_cols_per_warp;
+
+    float acc[MAX_V_NTILES][4];
+#pragma unroll
+    for (int nt = 0; nt < MAX_V_NTILES; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    const uint32_t* sq_u32 = reinterpret_cast<const uint32_t*>(s_q);
+    const uint32_t* skv_u32 = reinterpret_cast<const uint32_t*>(s_kv);
+    const uint32_t* sp_u32 = reinterpret_cast<const uint32_t*>(s_p);
+
+    for (long long p_tile = p_lo; p_tile < p_hi; p_tile += MLA_TC_BK) {
+        if (p_tile >= n_keys_q) break;
+        const int tile_n = int((p_tile + MLA_TC_BK < p_hi) ? MLA_TC_BK : (p_hi - p_tile));
+
+        // 1. Stage MLA_TC_BK KV rows into s_kv (dequantizing on the fly when QFMT > 0).
+        stage_kv_tile_vec8<QFMT, MLA_TC_THREADS>(s_kv, lat, lat_codes, lat_scales, s_iq4nl,
+                                                 p_tile, tile_n, k_dim, k_stride);
+        __syncthreads();
+
+        // 2. QK GEMM: S[16, 16] = Q[16, k_dim] * KV[16, k_dim]^T via Tensor Core m16n8k16.
+        float qk0 = 0.0f, qk1 = 0.0f, qk2 = 0.0f, qk3 = 0.0f;
+        const int kv_row = nw * 8 + gid;
+        for (int kt = kw; kt < k_tiles; kt += 4) {
+            const int k_col2 = kt * 8 + tid4;
+            const uint32_t a0 = sq_u32[gid * k_stride2 + k_col2];
+            const uint32_t a1 = sq_u32[(gid + 8) * k_stride2 + k_col2];
+            const uint32_t a2 = sq_u32[gid * k_stride2 + k_col2 + 4];
+            const uint32_t a3 = sq_u32[(gid + 8) * k_stride2 + k_col2 + 4];
+            const uint32_t b0 = (kv_row < tile_n) ? skv_u32[kv_row * k_stride2 + k_col2] : 0u;
+            const uint32_t b1 = (kv_row < tile_n) ? skv_u32[kv_row * k_stride2 + k_col2 + 4] : 0u;
+            mma_m16n8k16_f32_f16(qk0, qk1, qk2, qk3, a0, a1, a2, a3, b0, b1, qk0, qk1, qk2, qk3);
+        }
+        float* qk_dst = s_qk_part + kw * 256;
+        const int col0 = nw * 8 + tid4 * 2;
+        qk_dst[gid * 16 + col0] = qk0;
+        qk_dst[gid * 16 + col0 + 1] = qk1;
+        qk_dst[(gid + 8) * 16 + col0] = qk2;
+        qk_dst[(gid + 8) * 16 + col0 + 1] = qk3;
+        __syncthreads();
+
+        // 3. Online softmax over [16 heads, 16 keys]: 256 threads = 1 thread per (head, key).
+        {
+            const int h = threadIdx.x >> 4;
+            const int j = threadIdx.x & 15;
+            const bool valid_k = (j < tile_n) && (p_tile + j < n_keys_q);
+            const float raw_dot = s_qk_part[h * 16 + j] + s_qk_part[256 + h * 16 + j] +
+                                  s_qk_part[512 + h * 16 + j] + s_qk_part[768 + h * 16 + j];
+            const float s = valid_k ? (raw_dot * scale) : -CUDART_INF_F;
+            const float m_tile = halfwarp_max(s);
+            const float m_old = s_m[h];
+            float w = 0.0f;
+            float alpha = 1.0f;
+            if (m_tile != -CUDART_INF_F) {
+                const float m_new = fmaxf(m_old, m_tile);
+                alpha = (m_old == -CUDART_INF_F) ? 0.0f : expf(m_old - m_new);
+                w = valid_k ? expf(s - m_new) : 0.0f;
+                const float l_tile = halfwarp_sum(w);
+                if (j == 0) {
+                    s_m[h] = m_new;
+                    s_l[h] = s_l[h] * alpha + l_tile;
+                    s_alpha[h] = alpha;
+                }
+            } else if (j == 0) {
+                s_alpha[h] = 1.0f;
+            }
+            s_p[h * 16 + j] = __float2half(w);
+        }
+        __syncthreads();
+
+        // 4. PV GEMM: O[16, v_dim] = diag(alpha) * O + P[16, 16] * V[16, v_dim] via Tensor Core m16n8k16.
+        const uint32_t pa0 = sp_u32[gid * 8 + tid4];
+        const uint32_t pa1 = sp_u32[(gid + 8) * 8 + tid4];
+        const uint32_t pa2 = sp_u32[gid * 8 + tid4 + 4];
+        const uint32_t pa3 = sp_u32[(gid + 8) * 8 + tid4 + 4];
+        const float alpha0 = s_alpha[gid];
+        const float alpha1 = s_alpha[gid + 8];
+        const int r0 = tid4 * 2;
+        const int r1 = r0 + 1;
+        const int r2 = r0 + 8;
+        const int r3 = r2 + 1;
+#pragma unroll
+        for (int nt = 0; nt < MAX_V_NTILES; ++nt) {
+            if (nt < v_ntiles) {
+                if (alpha0 != 1.0f) {
+                    acc[nt][0] *= alpha0;
+                    acc[nt][1] *= alpha0;
+                }
+                if (alpha1 != 1.0f) {
+                    acc[nt][2] *= alpha1;
+                    acc[nt][3] *= alpha1;
+                }
+                const int vcol = v_warp_col + nt * 8 + gid;
+                const half2 vh0 = __halves2half2(r0 < tile_n ? s_kv[r0 * k_stride + vcol] : __float2half(0.0f),
+                                                 r1 < tile_n ? s_kv[r1 * k_stride + vcol] : __float2half(0.0f));
+                const half2 vh1 = __halves2half2(r2 < tile_n ? s_kv[r2 * k_stride + vcol] : __float2half(0.0f),
+                                                 r3 < tile_n ? s_kv[r3 * k_stride + vcol] : __float2half(0.0f));
+                const uint32_t vb0 = *reinterpret_cast<const uint32_t*>(&vh0);
+                const uint32_t vb1 = *reinterpret_cast<const uint32_t*>(&vh1);
+                mma_m16n8k16_f32_f16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                                     pa0, pa1, pa2, pa3, vb0, vb1,
+                                     acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 5. Epilogue: write normalized output (splits==1) or partial [acc, m, l] (splits>1).
+    const float l0 = s_l[gid];
+    const float l1 = s_l[gid + 8];
+    if (splits == 1) {
+        const float inv0 = l0 > 0.0f ? (1.0f / l0) : 0.0f;
+        const float inv1 = l1 > 0.0f ? (1.0f / l1) : 0.0f;
+        float* dst0 = out_or_tmp + size_t(q_base + gid) * v_dim + v_warp_col;
+        float* dst1 = out_or_tmp + size_t(q_base + gid + 8) * v_dim + v_warp_col;
+#pragma unroll
+        for (int nt = 0; nt < MAX_V_NTILES; ++nt) {
+            if (nt < v_ntiles) {
+                const int c = nt * 8 + tid4 * 2;
+                dst0[c] = acc[nt][0] * inv0;
+                dst0[c + 1] = acc[nt][1] * inv0;
+                dst1[c] = acc[nt][2] * inv1;
+                dst1[c + 1] = acc[nt][3] * inv1;
+            }
+        }
+    } else {
+        const size_t stride = size_t(v_dim + 2);
+        float* dst0 = out_or_tmp + (size_t(q_base + gid) * splits + s_id) * stride;
+        float* dst1 = out_or_tmp + (size_t(q_base + gid + 8) * splits + s_id) * stride;
+        if (l0 > 0.0f) {
+#pragma unroll
+            for (int nt = 0; nt < MAX_V_NTILES; ++nt) {
+                if (nt < v_ntiles) {
+                    const int c = v_warp_col + nt * 8 + tid4 * 2;
+                    dst0[c] = acc[nt][0];
+                    dst0[c + 1] = acc[nt][1];
+                }
+            }
+        }
+        if (l1 > 0.0f) {
+#pragma unroll
+            for (int nt = 0; nt < MAX_V_NTILES; ++nt) {
+                if (nt < v_ntiles) {
+                    const int c = v_warp_col + nt * 8 + tid4 * 2;
+                    dst1[c] = acc[nt][2];
+                    dst1[c + 1] = acc[nt][3];
+                }
+            }
+        }
+        if (threadIdx.x < 16) {
+            float* dm = out_or_tmp + (size_t(q_base + threadIdx.x) * splits + s_id) * stride;
+            dm[v_dim] = s_m[threadIdx.x];
+            dm[v_dim + 1] = s_l[threadIdx.x];
+        }
+    }
+}
+
+bool device_has_sm80() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static int cached[16] = {};
+    if (dev >= 0 && dev < 16 && cached[dev] != 0) return cached[dev] > 0;
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (dev >= 0 && dev < 16) cached[dev] = (major >= 8) ? 1 : -1;
+    return major >= 8;
+}
+
+template <int MAX_V_NTILES>
+void launch_mla_decode_tc(int lat_fmt, dim3 g, size_t smem, cudaStream_t s,
+                          const float* q, const uint16_t* lat, Kvq8 lat_q,
+                          long long pos, const long long* at, float* dst, int splits,
+                          int k_dim, int v_dim, int k_stride, int n_head, int rows, float scale) {
+    if (lat_fmt == 0) {
+        mla_decode_tc_kernel<MAX_V_NTILES, 0><<<g, MLA_TC_THREADS, smem, s>>>(
+            q, lat, nullptr, nullptr, pos, at, dst, splits, k_dim, v_dim, k_stride, n_head, rows, scale);
+    } else if (lat_fmt == 1) {
+        mla_decode_tc_kernel<MAX_V_NTILES, 1><<<g, MLA_TC_THREADS, smem, s>>>(
+            q, nullptr, lat_q.codes, lat_q.scales, pos, at, dst, splits, k_dim, v_dim, k_stride, n_head, rows, scale);
+    } else if (lat_fmt == 2) {
+        mla_decode_tc_kernel<MAX_V_NTILES, 2><<<g, MLA_TC_THREADS, smem, s>>>(
+            q, nullptr, lat_q.codes, lat_q.scales, pos, at, dst, splits, k_dim, v_dim, k_stride, n_head, rows, scale);
+    } else {
+        mla_decode_tc_kernel<MAX_V_NTILES, 3><<<g, MLA_TC_THREADS, smem, s>>>(
+            q, nullptr, lat_q.codes, lat_q.scales, pos, at, dst, splits, k_dim, v_dim, k_stride, n_head, rows, scale);
+    }
+}
+
+// Shared-KV multi-head split-KV MLA decode/window kernel (portable scalar fallback for sm_75 or unusual shapes):
 // 16 warps (512 threads) per block, 1 warp per query head. All 16 heads cooperate to stage MLA_DEC_BK KV rows
-// from the single shared latent cache `lat` into shared memory (using 128-bit uint4 loads when aligned), then
-// each warp computes dot products via warp_sum (zero per-key __syncthreads) and online softmax in registers.
-template <int MAX_K2, int MAX_V2>
-__global__ void mla_decode_shared_kernel(const float* __restrict__ q, const uint16_t* __restrict__ lat,
+// from the single shared latent cache `lat` (QFMT=0: fp16; QFMT=1: Q8_0; QFMT=2: Q4_0; QFMT=3: IQ4_NL) into shared
+// memory as fp16, then each warp computes dot products via warp_sum (zero per-key __syncthreads) and online softmax
+// in registers.
+template <int MAX_K2, int MAX_V2, int QFMT>
+__global__ void mla_decode_shared_kernel(const float* __restrict__ q,
+                                         const uint16_t* __restrict__ lat,
+                                         const int8_t* __restrict__ lat_codes,
+                                         const uint16_t* __restrict__ lat_scales,
                                          long long pos, const long long* __restrict__ at,
                                          float* __restrict__ out_or_tmp, int splits,
                                          int k_dim, int v_dim, int k_stride, int n_head, int rows, float scale) {
@@ -143,6 +544,28 @@ __global__ void mla_decode_shared_kernel(const float* __restrict__ q, const uint
     const int v_dim2 = v_dim >> 1;
     const int k_stride2 = k_stride >> 1;
 
+    // Fast exit for empty splits (common at short contexts when splits > n_keys_block).
+    if (p_lo >= p_hi) {
+        if (!valid_q) return;
+        if (splits == 1) {
+            float* dst = out_or_tmp + size_t(q_idx) * v_dim;
+#pragma unroll
+            for (int e = 0; e < MAX_V2; ++e) {
+                const int d2 = lane + e * WARP;
+                if (d2 < v_dim2) {
+                    dst[2 * d2] = 0.0f;
+                    dst[2 * d2 + 1] = 0.0f;
+                }
+            }
+        } else if (lane == 0) {
+            const size_t stride = size_t(v_dim + 2);
+            float* dst = out_or_tmp + (size_t(q_idx) * splits + s_id) * stride;
+            dst[v_dim] = -CUDART_INF_F;
+            dst[v_dim + 1] = 0.0f;
+        }
+        return;
+    }
+
     float2 q_reg[MAX_K2];
     float2 acc[MAX_V2];
     const float* q_row = valid_q ? (q + size_t(q_idx) * k_dim) : nullptr;
@@ -160,30 +583,59 @@ __global__ void mla_decode_shared_kernel(const float* __restrict__ q, const uint
 
     float m = -CUDART_INF_F;
     float l = 0.0f;
-    const half* cache = reinterpret_cast<const half*>(lat);
-    const bool use_vec4 = ((k_dim & 7) == 0) && ((reinterpret_cast<uintptr_t>(lat) & 15) == 0);
+    const half* cache = (QFMT == 0) ? reinterpret_cast<const half*>(lat) : nullptr;
+    const bool use_vec4 = (QFMT == 0) && ((k_dim & 7) == 0) && ((reinterpret_cast<uintptr_t>(lat) & 15) == 0);
+    const int nb = k_dim >> 5;
+    const uint8_t* codes_u8 = (QFMT >= 2) ? reinterpret_cast<const uint8_t*>(lat_codes) : nullptr;
 
     for (long long p_tile = p_lo; p_tile < p_hi; p_tile += MLA_DEC_BK) {
         const int tile_n = int((p_tile + MLA_DEC_BK < p_hi) ? MLA_DEC_BK : (p_hi - p_tile));
-        if (use_vec4) {
-            const int vec_per_row = k_dim >> 3;
-            const int vec_stride = k_stride >> 3;
-            const int total_vec = tile_n * vec_per_row;
-            const uint4* src4 = reinterpret_cast<const uint4*>(cache + size_t(p_tile) * k_dim);
-            uint4* dst4 = reinterpret_cast<uint4*>(s_kv);
-            for (int i = threadIdx.x; i < total_vec; i += MLA_DEC_WARPS * WARP) {
-                const int r = i / vec_per_row;
-                const int c = i % vec_per_row;
-                dst4[r * vec_stride + c] = src4[r * vec_per_row + c];
+        if constexpr (QFMT == 0) {
+            if (use_vec4) {
+                const int vec_per_row = k_dim >> 3;
+                const int vec_stride = k_stride >> 3;
+                const int total_vec = tile_n * vec_per_row;
+                const uint4* src4 = reinterpret_cast<const uint4*>(cache + size_t(p_tile) * k_dim);
+                uint4* dst4 = reinterpret_cast<uint4*>(s_kv);
+                for (int i = threadIdx.x; i < total_vec; i += MLA_DEC_WARPS * WARP) {
+                    const int r = i / vec_per_row;
+                    const int c = i % vec_per_row;
+                    dst4[r * vec_stride + c] = src4[r * vec_per_row + c];
+                }
+            } else {
+                const int total_h2 = tile_n * k_dim2;
+                const half2* src2 = reinterpret_cast<const half2*>(cache + size_t(p_tile) * k_dim);
+                half2* dst2 = reinterpret_cast<half2*>(s_kv);
+                for (int i = threadIdx.x; i < total_h2; i += MLA_DEC_WARPS * WARP) {
+                    const int r = i / k_dim2;
+                    const int c = i % k_dim2;
+                    dst2[r * k_stride2 + c] = src2[r * k_dim2 + c];
+                }
             }
         } else {
             const int total_h2 = tile_n * k_dim2;
-            const half2* src2 = reinterpret_cast<const half2*>(cache + size_t(p_tile) * k_dim);
             half2* dst2 = reinterpret_cast<half2*>(s_kv);
             for (int i = threadIdx.x; i < total_h2; i += MLA_DEC_WARPS * WARP) {
                 const int r = i / k_dim2;
                 const int c = i % k_dim2;
-                dst2[r * k_stride2 + c] = src2[r * k_dim2 + c];
+                const size_t row_idx = size_t(p_tile + r);
+                const float d = __half2float(__ushort_as_half(lat_scales[row_idx * nb + (c >> 4)]));
+                if constexpr (QFMT == 1) {
+                    const uint16_t pair = reinterpret_cast<const uint16_t*>(lat_codes + row_idx * k_dim)[c];
+                    const int8_t q0 = static_cast<int8_t>(pair & 0xffu);
+                    const int8_t q1 = static_cast<int8_t>(pair >> 8);
+                    dst2[r * k_stride2 + c] = __floats2half2_rn(float(q0) * d, float(q1) * d);
+                } else {
+                    const uint8_t b = codes_u8[row_idx * k_dim2 + c];
+                    const int lo = b & 0x0f;
+                    const int hi = b >> 4;
+                    if constexpr (QFMT == 2) {
+                        dst2[r * k_stride2 + c] = __floats2half2_rn(float(lo - 8) * d, float(hi - 8) * d);
+                    } else {
+                        dst2[r * k_stride2 + c] =
+                            __floats2half2_rn(float(k_bailing_iq4nl[lo]) * d, float(k_bailing_iq4nl[hi]) * d);
+                    }
+                }
             }
         }
         __syncthreads();
@@ -240,18 +692,71 @@ __global__ void mla_decode_shared_kernel(const float* __restrict__ q, const uint
         // tmp layout: [q_idx, s_id, v_dim + 2] -> [acc[0..v_dim-1], m, l]
         const size_t stride = size_t(v_dim + 2);
         float* dst = out_or_tmp + (size_t(q_idx) * splits + s_id) * stride;
+        if (l > 0.0f) {
 #pragma unroll
-        for (int e = 0; e < MAX_V2; ++e) {
-            const int d2 = lane + e * WARP;
-            if (d2 < v_dim2) {
-                dst[2 * d2] = acc[e].x;
-                dst[2 * d2 + 1] = acc[e].y;
+            for (int e = 0; e < MAX_V2; ++e) {
+                const int d2 = lane + e * WARP;
+                if (d2 < v_dim2) {
+                    dst[2 * d2] = acc[e].x;
+                    dst[2 * d2 + 1] = acc[e].y;
+                }
             }
         }
         if (lane == 0) {
             dst[v_dim] = m;
             dst[v_dim + 1] = l;
         }
+    }
+}
+
+template <int QFMT>
+__global__ void mla_dequant_tile_kernel(const int8_t* __restrict__ lat_codes,
+                                        const uint16_t* __restrict__ lat_scales,
+                                        half* __restrict__ dst, long long k0, int nk, int k_dim) {
+    const int k_dim2 = k_dim >> 1;
+    const int nb = k_dim >> 5;
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = size_t(nk) * size_t(k_dim2);
+    if (idx >= total) return;
+    const int r = int(idx / k_dim2);
+    const int c = int(idx % k_dim2);
+    const size_t row_idx = size_t(k0 + r);
+    const float d = __half2float(__ushort_as_half(lat_scales[row_idx * nb + (c >> 4)]));
+    half2* dst2 = reinterpret_cast<half2*>(dst);
+    if constexpr (QFMT == 1) {
+        const uint16_t pair = reinterpret_cast<const uint16_t*>(lat_codes + row_idx * k_dim)[c];
+        const int8_t q0 = static_cast<int8_t>(pair & 0xffu);
+        const int8_t q1 = static_cast<int8_t>(pair >> 8);
+        dst2[idx] = __floats2half2_rn(float(q0) * d, float(q1) * d);
+    } else {
+        const uint8_t b = reinterpret_cast<const uint8_t*>(lat_codes)[row_idx * k_dim2 + c];
+        const int lo = b & 0x0f;
+        const int hi = b >> 4;
+        if constexpr (QFMT == 2) {
+            dst2[idx] = __floats2half2_rn(float(lo - 8) * d, float(hi - 8) * d);
+        } else {
+            dst2[idx] = __floats2half2_rn(float(k_bailing_iq4nl[lo]) * d, float(k_bailing_iq4nl[hi]) * d);
+        }
+    }
+}
+
+template <int K2, int V2>
+void launch_mla_decode(int lat_fmt, dim3 g, int b, size_t smem, cudaStream_t s,
+                       const float* q, const uint16_t* lat, Kvq8 lat_q,
+                       long long pos, const long long* at, float* dst, int splits,
+                       int k_dim, int v_dim, int k_stride, int n_head, int rows, float scale) {
+    if (lat_fmt == 0) {
+        mla_decode_shared_kernel<K2, V2, 0><<<g, b, smem, s>>>(
+            q, lat, nullptr, nullptr, pos, at, dst, splits, k_dim, v_dim, k_stride, n_head, rows, scale);
+    } else if (lat_fmt == 1) {
+        mla_decode_shared_kernel<K2, V2, 1><<<g, b, smem, s>>>(
+            q, nullptr, lat_q.codes, lat_q.scales, pos, at, dst, splits, k_dim, v_dim, k_stride, n_head, rows, scale);
+    } else if (lat_fmt == 2) {
+        mla_decode_shared_kernel<K2, V2, 2><<<g, b, smem, s>>>(
+            q, nullptr, lat_q.codes, lat_q.scales, pos, at, dst, splits, k_dim, v_dim, k_stride, n_head, rows, scale);
+    } else {
+        mla_decode_shared_kernel<K2, V2, 3><<<g, b, smem, s>>>(
+            q, nullptr, lat_q.codes, lat_q.scales, pos, at, dst, splits, k_dim, v_dim, k_stride, n_head, rows, scale);
     }
 }
 
@@ -575,16 +1080,22 @@ size_t mla_work_floats(int splits, int split_max_rows, int n_head, int k_dim, in
     const size_t p16_f = align4((M_max * size_t(MLA_PREFILL_K) + 1u) / 2u);
     const size_t pv32_f = align4(M_max * size_t(v_dim));
     const size_t vec_f = align4(M_max);
-    const size_t pref = q16_f + s32_f + p16_f + pv32_f + 3u * vec_f;
+    const size_t kv16_f = align4((size_t(MLA_PREFILL_K) * size_t(k_dim) + 1u) / 2u);
+    const size_t pref = q16_f + s32_f + p16_f + pv32_f + 3u * vec_f + kv16_f;
     return std::max(dec, pref);
 }
 
 void mla_attend(const float* q, const uint16_t* lat, int64_t pos, int rows, float* tmp, int splits, int split_max_rows,
                 float* out, int k_dim, int v_dim, int n_head, float scale, void* stream, const long long* at,
-                void* blas) {
+                void* blas, Kvq8 lat_q) {
     if (rows <= 0) return;
     if (k_dim > MLA_THREADS * MLA_MAX_ELEMS || v_dim > k_dim || (k_dim & 1) || (v_dim & 1))
         throw std::invalid_argument("mla_attend: k_dim/v_dim must be even and <= 1024");
+    const int lat_fmt = lat_q.codes ? (lat_q.kind ? lat_q.kind : 1) : 0;
+    if (lat_fmt < 0 || lat_fmt > 3)
+        throw std::invalid_argument("mla_attend: unsupported quantized KV format");
+    if (lat_fmt > 0 && ((k_dim & 31) != 0 || lat_q.scales == nullptr))
+        throw std::invalid_argument("mla_attend: quantized MLA requires k_dim % 32 == 0 and non-null scales");
 
     // Prefill path: tiled cuBLAS FP16 Tensor Core GEMMs with FP32 accumulation + online softmax.
     if (rows > split_max_rows && at == nullptr && blas != nullptr && tmp != nullptr) {
@@ -603,6 +1114,7 @@ void mla_attend(const float* q, const uint16_t* lat, int64_t pos, int rows, floa
         float* m_run = pv_f32 + pv32_f;
         float* l_run = m_run + vec_f;
         float* alpha = l_run + vec_f;
+        half* kv_deq_f16 = reinterpret_cast<half*>(alpha + vec_f);
 
         const float one = 1.0f, zero = 0.0f;
         for (int q0 = 0; q0 < rows; q0 += MLA_PREFILL_Q) {
@@ -621,7 +1133,24 @@ void mla_attend(const float* q, const uint16_t* lat, int64_t pos, int rows, floa
                 const int nk = (int) std::min<int64_t>(MLA_PREFILL_K, n_keys - k0);
                 const bool is_first = (k0 == 0);
                 const bool is_last = (k0 + nk >= n_keys);
-                const uint16_t* kv_tile = lat + size_t(k0) * size_t(k_dim);
+                const void* kv_tile = nullptr;
+                if (lat_fmt == 0) {
+                    kv_tile = lat + size_t(k0) * size_t(k_dim);
+                } else {
+                    const size_t pairs = size_t(nk) * size_t(k_dim >> 1);
+                    if (lat_fmt == 1) {
+                        mla_dequant_tile_kernel<1><<<grid(pairs, 256), 256, 0, cs(stream)>>>(
+                            lat_q.codes, lat_q.scales, kv_deq_f16, (long long) k0, nk, k_dim);
+                    } else if (lat_fmt == 2) {
+                        mla_dequant_tile_kernel<2><<<grid(pairs, 256), 256, 0, cs(stream)>>>(
+                            lat_q.codes, lat_q.scales, kv_deq_f16, (long long) k0, nk, k_dim);
+                    } else {
+                        mla_dequant_tile_kernel<3><<<grid(pairs, 256), 256, 0, cs(stream)>>>(
+                            lat_q.codes, lat_q.scales, kv_deq_f16, (long long) k0, nk, k_dim);
+                    }
+                    ck("mla_dequant_tile");
+                    kv_tile = kv_deq_f16;
+                }
 
                 blas_ck(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, nk, M, k_dim, &one,
                                      kv_tile, CUDA_R_16F, k_dim,
@@ -650,18 +1179,33 @@ void mla_attend(const float* q, const uint16_t* lat, int64_t pos, int rows, floa
         return;
     }
 
-    // Decode / speculative-window path: shared-KV multi-head split-KV kernel (CUDA-graph safe via `at`).
+    // Decode / speculative-window path: Tensor Core m16n8k16 on sm_80+ for standard MLA shapes (CUDA-graph safe via `at`).
     const int use_splits = (rows <= split_max_rows && splits > 1 && tmp != nullptr) ? splits : 1;
-    const int q_blocks = (rows * n_head + MLA_DEC_WARPS - 1) / MLA_DEC_WARPS;
-    const int k_stride = (k_dim + 7) & ~7;
-    const size_t smem_bytes = size_t(MLA_DEC_BK) * size_t(k_stride) * sizeof(half);
     float* dst = use_splits == 1 ? out : tmp;
-    if (k_dim <= 640 && v_dim <= 512) {
-        mla_decode_shared_kernel<10, 8><<<dim3(use_splits, q_blocks), MLA_DEC_WARPS * WARP, smem_bytes, cs(stream)>>>(
-            q, lat, (long long) pos, at, dst, use_splits, k_dim, v_dim, k_stride, n_head, rows, scale);
+    const bool use_tc = device_has_sm80() && ((n_head & 15) == 0) && ((k_dim & 15) == 0) && ((v_dim & 63) == 0) &&
+                        k_dim <= 640 && v_dim <= 512;
+    if (use_tc) {
+        const int q_groups = rows * (n_head >> 4);
+        // k_stride = multiple of 16 + 8 (8-half = 16-byte aligned for uint4, bank-conflict-free for strided PV loads).
+        const int k_stride = ((k_dim + 15) & ~15) + 8;
+        const size_t smem_bytes =
+            2 * size_t(16) * size_t(k_stride) * sizeof(half) + 1024 * sizeof(float) + 256 * sizeof(half) + 64 * sizeof(float);
+        launch_mla_decode_tc<8>(lat_fmt, dim3(use_splits, q_groups), smem_bytes, cs(stream),
+                                q, lat, lat_q, (long long) pos, at, dst, use_splits, k_dim, v_dim, k_stride, n_head,
+                                rows, scale);
     } else {
-        mla_decode_shared_kernel<16, 16><<<dim3(use_splits, q_blocks), MLA_DEC_WARPS * WARP, smem_bytes, cs(stream)>>>(
-            q, lat, (long long) pos, at, dst, use_splits, k_dim, v_dim, k_stride, n_head, rows, scale);
+        const int q_blocks = (rows * n_head + MLA_DEC_WARPS - 1) / MLA_DEC_WARPS;
+        const int k_stride = (k_dim + 7) & ~7;
+        const size_t smem_bytes = size_t(MLA_DEC_BK) * size_t(k_stride) * sizeof(half);
+        if (k_dim <= 640 && v_dim <= 512) {
+            launch_mla_decode<10, 8>(lat_fmt, dim3(use_splits, q_blocks), MLA_DEC_WARPS * WARP, smem_bytes, cs(stream),
+                                     q, lat, lat_q, (long long) pos, at, dst, use_splits, k_dim, v_dim, k_stride, n_head,
+                                     rows, scale);
+        } else {
+            launch_mla_decode<16, 16>(lat_fmt, dim3(use_splits, q_blocks), MLA_DEC_WARPS * WARP, smem_bytes, cs(stream),
+                                      q, lat, lat_q, (long long) pos, at, dst, use_splits, k_dim, v_dim, k_stride, n_head,
+                                      rows, scale);
+        }
     }
     ck("mla_attend");
     if (use_splits > 1) {

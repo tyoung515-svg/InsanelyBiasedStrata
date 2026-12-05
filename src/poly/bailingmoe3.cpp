@@ -18,7 +18,7 @@ namespace strata::poly {
 namespace {
 
 constexpr int kConv = 4;
-constexpr int kMlaSplits = 64;
+constexpr int kMlaSplits = 128;
 constexpr int kMlaSplitMaxRows = 8;
 constexpr float kMinWeightSum = 6.103515625e-5f;
 constexpr float kLoopNormEps = 1e-6f;
@@ -93,6 +93,8 @@ void BailingMoe3::load_geometry() {
     need(kda_lb_ < 0.f, "kda.gate_lower_bound must be negative");
     need(qk_rope_ > 0 && qk_rope_ % 2 == 0 && qk_nope_ > 0, "bad MLA rope/nope dimensions");
     need(mla_k_cache_ <= 1024, "MLA kv_lora_rank + rope_dim exceeds 1024");
+    need(!kv_is_quant(opt_.kv_format) || (mla_k_cache_ % 32 == 0),
+         "quantized MLA KV requires (kv_lora_rank + rope_dim) to be a multiple of 32");
     need(gating_func_ == 1 || gating_func_ == 2, "expert_gating_func must be softmax (1) or sigmoid (2)");
     need(n_expert_groups_ >= 1 && n_expert_groups_ <= 64 && (n_expert_ == 0 || n_expert_ % n_expert_groups_ == 0) &&
              n_group_used_ >= 1 && n_group_used_ <= n_expert_groups_,
@@ -251,14 +253,26 @@ int BailingMoe3::widest() const {
 void BailingMoe3::alloc_caches() {
     const size_t conv_n = size_t(3) * d_inner_ * (kConv - 1);
     const size_t s_n = size_t(n_head_) * kda_dim_ * kda_dim_;
+    const bool qkv = kv_is_quant(opt_.kv_format);
     const size_t lat_row = (size_t) mla_k_cache_ * sizeof(uint16_t);
+    const size_t lat_crow = kv_codes_bytes(opt_.kv_format, (size_t) mla_k_cache_);
+    const size_t lat_srow = (size_t) (mla_k_cache_ / 32) * sizeof(uint16_t);
     float* st = state_;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
         if (!runs(il)) continue;
         if (B.mla) {
-            B.lat.resize((size_t) B.n_slots, nullptr);
-            for (int p = 0; p < B.n_slots; ++p) B.lat[(size_t) p] = (uint16_t*) kv_alloc(lat_row, 1);
+            if (qkv) {
+                B.lat_codes.resize((size_t) B.n_slots, nullptr);
+                B.lat_scales.resize((size_t) B.n_slots, nullptr);
+                for (int p = 0; p < B.n_slots; ++p) {
+                    B.lat_codes[(size_t) p] = (int8_t*) kv_alloc(lat_crow, 1);
+                    B.lat_scales[(size_t) p] = (uint16_t*) kv_alloc(lat_srow, 1);
+                }
+            } else {
+                B.lat.resize((size_t) B.n_slots, nullptr);
+                for (int p = 0; p < B.n_slots; ++p) B.lat[(size_t) p] = (uint16_t*) kv_alloc(lat_row, 1);
+            }
         } else {
             B.conv.resize((size_t) B.n_slots, nullptr);
             B.s.resize((size_t) B.n_slots, nullptr);
@@ -334,21 +348,40 @@ void BailingMoe3::save_layer(int il, int64_t, uint8_t* dst) {
 }
 
 size_t BailingMoe3::card_row_bytes() const {
-    return (size_t) n_mla_slots_ * (size_t) mla_k_cache_ * sizeof(uint16_t);
+    const size_t per_slot = kv_is_quant(opt_.kv_format)
+                                ? (kv_codes_bytes(opt_.kv_format, (size_t) mla_k_cache_) +
+                                   (size_t) (mla_k_cache_ / 32) * sizeof(uint16_t))
+                                : (size_t) mla_k_cache_ * sizeof(uint16_t);
+    return (size_t) n_mla_slots_ * per_slot;
 }
 
 void BailingMoe3::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (first < 0 || n < 0 || first + n > opt_.max_context)
         throw std::logic_error("save_rows: the rows are outside the context");
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
+    const bool qkv = kv_is_quant(opt_.kv_format);
     const size_t row = (size_t) mla_k_cache_ * sizeof(uint16_t);
+    const size_t crow = kv_codes_bytes(opt_.kv_format, (size_t) mla_k_cache_);
+    const size_t srow = (size_t) (mla_k_cache_ / 32) * sizeof(uint16_t);
     const size_t at = (size_t) first, rows = (size_t) n;
-    for (const Block& B : blocks_) {
-        if (!B.mla || rows == 0) continue;
+    for (int il = 0; il < (int) blocks_.size(); ++il) {
+        const Block& B = blocks_[(size_t) il];
+        if (!runs(il) || !B.mla || rows == 0) continue;
         for (int p = 0; p < B.n_slots; ++p) {
-            ck(cudaMemcpy(dst, (const uint8_t*) B.lat[(size_t) p] + at * row, rows * row, cudaMemcpyDeviceToHost),
-               "save rows");
-            dst += rows * row;
+            if (qkv) {
+                ck(cudaMemcpy(dst, (const uint8_t*) B.lat_codes[(size_t) p] + at * crow, rows * crow,
+                              cudaMemcpyDeviceToHost),
+                   "save rows");
+                dst += rows * crow;
+                ck(cudaMemcpy(dst, (const uint8_t*) B.lat_scales[(size_t) p] + at * srow, rows * srow,
+                              cudaMemcpyDeviceToHost),
+                   "save rows");
+                dst += rows * srow;
+            } else {
+                ck(cudaMemcpy(dst, (const uint8_t*) B.lat[(size_t) p] + at * row, rows * row, cudaMemcpyDeviceToHost),
+                   "save rows");
+                dst += rows * row;
+            }
         }
     }
 }
@@ -358,15 +391,30 @@ void BailingMoe3::load_card_rows(const uint8_t* src, int64_t from, int64_t count
         throw std::logic_error("load_rows: the rows are outside what was saved");
     cover(first + n);
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
+    const bool qkv = kv_is_quant(opt_.kv_format);
     const size_t row = (size_t) mla_k_cache_ * sizeof(uint16_t);
+    const size_t crow = kv_codes_bytes(opt_.kv_format, (size_t) mla_k_cache_);
+    const size_t srow = (size_t) (mla_k_cache_ / 32) * sizeof(uint16_t);
     const size_t at = (size_t) first, rows = (size_t) n, skip = (size_t) (first - from), all = (size_t) count;
-    for (const Block& B : blocks_) {
-        if (!B.mla || rows == 0) continue;
+    for (int il = 0; il < (int) blocks_.size(); ++il) {
+        const Block& B = blocks_[(size_t) il];
+        if (!runs(il) || !B.mla || rows == 0) continue;
         for (int p = 0; p < B.n_slots; ++p) {
-            ck(cudaMemcpy((uint8_t*) B.lat[(size_t) p] + at * row, src + skip * row, rows * row,
-                          cudaMemcpyHostToDevice),
-               "load rows");
-            src += all * row;
+            if (qkv) {
+                ck(cudaMemcpy((uint8_t*) B.lat_codes[(size_t) p] + at * crow, src + skip * crow, rows * crow,
+                              cudaMemcpyHostToDevice),
+                   "load rows");
+                src += all * crow;
+                ck(cudaMemcpy((uint8_t*) B.lat_scales[(size_t) p] + at * srow, src + skip * srow, rows * srow,
+                              cudaMemcpyHostToDevice),
+                   "load rows");
+                src += all * srow;
+            } else {
+                ck(cudaMemcpy((uint8_t*) B.lat[(size_t) p] + at * row, src + skip * row, rows * row,
+                              cudaMemcpyHostToDevice),
+                   "load rows");
+                src += all * row;
+            }
         }
     }
 }
@@ -431,7 +479,10 @@ void BailingMoe3::kda(Block& B, int slot, int n) {
 
 void BailingMoe3::mla(Block& B, int slot, int64_t pos, int n) {
     const long long* at = recording_ ? at_ : nullptr;
-    uint16_t* lat = B.lat[(size_t) slot];
+    const bool qkv = kv_is_quant(opt_.kv_format);
+    const int kkind = kv_kind(opt_.kv_format);
+    uint16_t* lat = qkv ? nullptr : B.lat[(size_t) slot];
+    const Kvq8 lat_q = qkv ? Kvq8{B.lat_codes[(size_t) slot], B.lat_scales[(size_t) slot], kkind} : Kvq8{};
 
     if (q_rank_ > 0) {
         lin(B.q_a, xn_, q_t1_, n, xq_);
@@ -447,15 +498,22 @@ void BailingMoe3::mla(Block& B, int slot, int64_t pos, int n) {
     bailing_concat_q(q_abs_, q_all_, q_mla_, kv_rank_, qk_nope_, qk_rope_, n_head_ * n, st_);
 
     lin(B.kv_a, xn_, kv_all_, n, xq_);
-    // Rotate k_pe in place (interleaved pairs), RMSNorm kv prefix, store [kv, k_pe] to fp16 cache
+    // Rotate k_pe in place (interleaved pairs), RMSNorm kv prefix, store [kv, k_pe] to fp16 or quantized cache
     dsv4_rope(kv_all_, kv_all_, mla_k_cache_, 1, kv_rank_, qk_rope_, rope_, pos, 1, n, false, 0.f, false, st_, at);
     bailing_norm_kv_prefix(kv_all_, fp(B.kv_a_norm), kv_mla_, kv_rank_, qk_rope_, n, rms_eps_, st_);
-    if (at) store_f16_at(kv_mla_, lat, mla_k_cache_, at, n, 0, st_);
-    else store_f16(kv_mla_, lat, mla_k_cache_, pos, n, st_);
+    if (qkv) {
+        if (at) store_kv_q_at(kv_mla_, B.lat_codes[(size_t) slot], B.lat_scales[(size_t) slot], mla_k_cache_, at, n, 0,
+                              kkind, st_);
+        else store_kv_q(kv_mla_, B.lat_codes[(size_t) slot], B.lat_scales[(size_t) slot], mla_k_cache_, pos, n, kkind,
+                        st_);
+    } else {
+        if (at) store_f16_at(kv_mla_, lat, mla_k_cache_, at, n, 0, st_);
+        else store_f16(kv_mla_, lat, mla_k_cache_, pos, n, st_);
+    }
 
     const float kq_scale = 1.f / std::sqrt((float) mla_k_);
     mla_attend(q_mla_, lat, pos, n, mla_tmp_, kMlaSplits, kMlaSplitMaxRows, kqv_, mla_k_cache_, kv_rank_, n_head_,
-               kq_scale, st_, at, blas_);
+               kq_scale, st_, at, blas_, lat_q);
 
     lin(B.v_b, kqv_, vout_, n, nullptr, mla_v_);
     if (B.attn_gate.p) {

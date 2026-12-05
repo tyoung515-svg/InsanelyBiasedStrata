@@ -66,7 +66,9 @@ private:
         // MLA (dense latent attention with interleaved RoPE + per-head output gate)
         Dev q_a, q_a_norm, q_b, wq_direct;
         Dev kv_a, kv_a_norm, k_b, v_b, attn_gate;
-        std::vector<uint16_t*> lat;  ///< per-pass slot: max_context * (kv_rank + qk_rope), fp16
+        std::vector<uint16_t*> lat;        ///< per-pass slot: max_context * (kv_rank + qk_rope), fp16
+        std::vector<int8_t*> lat_codes;    ///< per-pass slot: quantized latent codes (Q8_0 / Q4_0 / IQ4_NL)
+        std::vector<uint16_t*> lat_scales; ///< per-pass slot: fp16 scales per 32-element block
 
         // Leading dense FFN
         Dev ffn_gate, ffn_up, ffn_down;
