@@ -70,6 +70,15 @@ Serve a **`bailingmoe3` / `bailingmoe3_loop`** GGUF:
 | **En-Sane-heal-Small** (`qwen4exp_loop`, `T=2` / 56 virtual layers) | 24.8 GB (11.5 GB CPU PLE) | `9,935 / 10,496` (`94.7%`) | 1,043–1,183 (5.3K ctx) | **83–90 tok/s** (up to **104 tok/s** on 10.4K tool turns; **53–60 tok/s** at 13–14K ctx) | 54/56 virtual layers + 100% of MTP in VRAM (`3.0–3.26×` over initial 27.6 tok/s baseline) |
 | **Qwen4-35B-A3B-UD-IQ4_NL** (stock `qwen4exp`, 40 layers) | 30.8 GB (2 shards) | `6,639 / 10,496` (`63.3%`) | 238–300+ | **58–77 tok/s** (up to 24.6K ctx w/ cached images) | Verified multi-turn Python + `view_image` agentic runs |
 
+#### KV Cache Quantization (`--kv`, measured on `En-Sane-heal-Small.gguf`, 5.3K sparse QSA NIAH)
+
+| Format | Bytes / 32 elems | KV VRAM vs FP16 | 5.3K Sparse NIAH | 5.3K Prefill | Decode (`fan` 200 tok) | Precision / Use Case |
+|---|---:|---:|---|---:|---:|---|
+| `fp16` (default) | 64 B | 1.00× | PASS | 1,043 tok/s | 83–90 tok/s | Full precision |
+| `q8_0` (`q8`) | 34 B | ~0.53× (~1.9× smaller) | PASS | 966 tok/s | 74.1 tok/s | Near-lossless daily driver |
+| `iq4_nl` (`iq4nl`) | 18 B | ~0.28× (~3.6× smaller) | PASS | 1,006 tok/s | 79.8 tok/s | Same 4-bit footprint as `q4_0` with ~14% lower MSE (`0.00642` vs `0.00744`) via Gaussian-optimal centroids |
+| `q4_0` (`q4`) | 18 B | ~0.28× (~3.6× smaller) | PASS | 1,025 tok/s | 82.9 tok/s | Maximum KV compression & fastest 4-bit store |
+
 #### `WebBrain-LingLoop-8B-A1.3B-LoopUD-Q6_v2.gguf` (`bailingmoe3_loop`, `T=2` / 40 effective layers)
 
 | Context | Prefill (`tok/s`) | Pure Decode `--window 1` | Speculative Lookup `--window 8` |
