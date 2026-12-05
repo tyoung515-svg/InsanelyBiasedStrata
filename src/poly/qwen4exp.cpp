@@ -409,15 +409,33 @@ void Qwen4Exp::alloc_caches() {
                 st += s_n;
             }
         } else {
-            B.keys.resize(static_cast<size_t>(B.n_slots), nullptr);
-            B.vals.resize(static_cast<size_t>(B.n_slots), nullptr);
+            const bool qkv = kv_is_quant(opt_.kv_format);
+            const size_t kv_elems = static_cast<size_t>(n_kv_) * static_cast<size_t>(head_dim_);
+            const size_t codes_row = kv_codes_bytes(opt_.kv_format, kv_elems);
+            const size_t scales_row = (kv_elems / 32) * sizeof(uint16_t);
+            if (qkv) {
+                B.k_codes.resize(static_cast<size_t>(B.n_slots), nullptr);
+                B.k_scales.resize(static_cast<size_t>(B.n_slots), nullptr);
+                B.v_codes.resize(static_cast<size_t>(B.n_slots), nullptr);
+                B.v_scales.resize(static_cast<size_t>(B.n_slots), nullptr);
+            } else {
+                B.keys.resize(static_cast<size_t>(B.n_slots), nullptr);
+                B.vals.resize(static_cast<size_t>(B.n_slots), nullptr);
+            }
             if (B.has_idx) {
                 B.idx_pool.resize(static_cast<size_t>(B.n_slots), nullptr);
                 B.idx_ring.resize(static_cast<size_t>(B.n_slots), nullptr);
             }
             for (int p = 0; p < B.n_slots; ++p) {
-                B.keys[static_cast<size_t>(p)] = static_cast<uint16_t*>(kv_alloc(kv_row, 1));
-                B.vals[static_cast<size_t>(p)] = static_cast<uint16_t*>(kv_alloc(kv_row, 1));
+                if (qkv) {
+                    B.k_codes[static_cast<size_t>(p)] = static_cast<int8_t*>(kv_alloc(codes_row, 1));
+                    B.k_scales[static_cast<size_t>(p)] = static_cast<uint16_t*>(kv_alloc(scales_row, 1));
+                    B.v_codes[static_cast<size_t>(p)] = static_cast<int8_t*>(kv_alloc(codes_row, 1));
+                    B.v_scales[static_cast<size_t>(p)] = static_cast<uint16_t*>(kv_alloc(scales_row, 1));
+                } else {
+                    B.keys[static_cast<size_t>(p)] = static_cast<uint16_t*>(kv_alloc(kv_row, 1));
+                    B.vals[static_cast<size_t>(p)] = static_cast<uint16_t*>(kv_alloc(kv_row, 1));
+                }
                 if (B.has_idx) {
                     B.idx_pool[static_cast<size_t>(p)] =
                         static_cast<float*>(kv_alloc(static_cast<size_t>(idx_dim_) * sizeof(float), kpool_));
@@ -505,6 +523,11 @@ void Qwen4Exp::assign_scratch() {
     att_ = fbuf(heads);
     attn_score_ = fbuf(static_cast<size_t>(chunk_) * static_cast<size_t>(n_head_) * static_cast<size_t>(dense_max_kv_));
     if (rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * static_cast<size_t>(n_head_));
+    if (rows_ >= kStageRows && kv_is_quant(opt_.kv_format)) {
+        work_halves_ = static_cast<size_t>(std::min(1024, dense_max_kv_)) * static_cast<size_t>(n_kv_) *
+                       static_cast<size_t>(head_dim_);
+        q8w_ = fbuf((2 * work_halves_ + 1) / 2);
+    }
     if (kpool_ > 0) {
         ikr_ = fbuf(n * static_cast<size_t>(idx_dim_));
         iqr_ = fbuf(n * static_cast<size_t>(idx_heads_) * static_cast<size_t>(idx_dim_));
@@ -712,7 +735,10 @@ void Qwen4Exp::save_layer(int il, int64_t pos, uint8_t* dst) {
 
 size_t Qwen4Exp::card_row_bytes() const {
     size_t total = 0;
-    const size_t kv_b = 2 * static_cast<size_t>(n_kv_) * static_cast<size_t>(head_dim_) * sizeof(uint16_t);
+    const size_t kv_elems = static_cast<size_t>(n_kv_) * static_cast<size_t>(head_dim_);
+    const size_t kv_b = kv_is_quant(opt_.kv_format)
+                            ? 2 * (kv_codes_bytes(opt_.kv_format, kv_elems) + (kv_elems / 32) * sizeof(uint16_t))
+                            : 2 * kv_elems * sizeof(uint16_t);
     const size_t idx_b = static_cast<size_t>(idx_dim_) * sizeof(float);
     for (int il = 0; il < static_cast<int>(blocks_.size()); ++il) {
         const Block& B = blocks_[static_cast<size_t>(il)];
@@ -727,8 +753,14 @@ void Qwen4Exp::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         throw std::logic_error("save_rows: the rows are outside the context");
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
     if (n == 0) return;
-    const size_t row = static_cast<size_t>(n_kv_) * static_cast<size_t>(head_dim_) * sizeof(uint16_t);
+    const bool qkv = kv_is_quant(opt_.kv_format);
+    const size_t kv_elems = static_cast<size_t>(n_kv_) * static_cast<size_t>(head_dim_);
+    const size_t row = kv_elems * sizeof(uint16_t);
     const size_t at = static_cast<size_t>(first) * row, bytes = static_cast<size_t>(n) * row;
+    const size_t crow = kv_codes_bytes(opt_.kv_format, kv_elems);
+    const size_t srow = (kv_elems / 32) * sizeof(uint16_t);
+    const size_t at_c = static_cast<size_t>(first) * crow, n_c = static_cast<size_t>(n) * crow;
+    const size_t at_s = static_cast<size_t>(first) * srow, n_s = static_cast<size_t>(n) * srow;
     const size_t key = static_cast<size_t>(idx_dim_) * sizeof(float);
     const int64_t p0 = kpool_ > 0 ? first / kpool_ : 0;
     const int64_t p1 = kpool_ > 0 ? (first + n) / kpool_ : 0;
@@ -736,20 +768,34 @@ void Qwen4Exp::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         const Block& B = blocks_[static_cast<size_t>(il)];
         if (!runs(il) || B.gdn) continue;
         for (int s = 0; s < B.n_slots; ++s) {
-            ck(cudaMemcpy(dst, reinterpret_cast<const uint8_t*>(B.keys[static_cast<size_t>(s)]) + at, bytes,
-                          cudaMemcpyDeviceToHost),
-               "save rows");
-            dst += bytes;
-            ck(cudaMemcpy(dst, reinterpret_cast<const uint8_t*>(B.vals[static_cast<size_t>(s)]) + at, bytes,
-                          cudaMemcpyDeviceToHost),
-               "save rows");
-            dst += bytes;
+            const size_t si = static_cast<size_t>(s);
+            if (qkv) {
+                ck(cudaMemcpy(dst, reinterpret_cast<const uint8_t*>(B.k_codes[si]) + at_c, n_c, cudaMemcpyDeviceToHost),
+                   "save rows");
+                dst += n_c;
+                ck(cudaMemcpy(dst, reinterpret_cast<const uint8_t*>(B.k_scales[si]) + at_s, n_s, cudaMemcpyDeviceToHost),
+                   "save rows");
+                dst += n_s;
+                ck(cudaMemcpy(dst, reinterpret_cast<const uint8_t*>(B.v_codes[si]) + at_c, n_c, cudaMemcpyDeviceToHost),
+                   "save rows");
+                dst += n_c;
+                ck(cudaMemcpy(dst, reinterpret_cast<const uint8_t*>(B.v_scales[si]) + at_s, n_s, cudaMemcpyDeviceToHost),
+                   "save rows");
+                dst += n_s;
+            } else {
+                ck(cudaMemcpy(dst, reinterpret_cast<const uint8_t*>(B.keys[si]) + at, bytes, cudaMemcpyDeviceToHost),
+                   "save rows");
+                dst += bytes;
+                ck(cudaMemcpy(dst, reinterpret_cast<const uint8_t*>(B.vals[si]) + at, bytes, cudaMemcpyDeviceToHost),
+                   "save rows");
+                dst += bytes;
+            }
             if (B.has_idx) {
                 std::memset(dst, 0, static_cast<size_t>(n) * key);
                 if (p1 > p0) {
                     ck(cudaMemcpy2D(dst + static_cast<size_t>(p0 * kpool_ + kpool_ - 1 - first) * key,
                                     static_cast<size_t>(kpool_) * key,
-                                    B.idx_pool[static_cast<size_t>(s)] + static_cast<size_t>(p0) * idx_dim_, key, key,
+                                    B.idx_pool[si] + static_cast<size_t>(p0) * idx_dim_, key, key,
                                     static_cast<size_t>(p1 - p0), cudaMemcpyDeviceToHost),
                        "save rows");
                 }
@@ -765,9 +811,17 @@ void Qwen4Exp::load_card_rows(const uint8_t* src, int64_t from, int64_t count, i
     cover(first + n);
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
     if (n == 0) return;
-    const size_t row = static_cast<size_t>(n_kv_) * static_cast<size_t>(head_dim_) * sizeof(uint16_t);
+    const bool qkv = kv_is_quant(opt_.kv_format);
+    const size_t kv_elems = static_cast<size_t>(n_kv_) * static_cast<size_t>(head_dim_);
+    const size_t row = kv_elems * sizeof(uint16_t);
     const size_t at = static_cast<size_t>(first) * row, bytes = static_cast<size_t>(n) * row;
     const size_t skip = static_cast<size_t>(first - from) * row, all = static_cast<size_t>(count) * row;
+    const size_t crow = kv_codes_bytes(opt_.kv_format, kv_elems);
+    const size_t srow = (kv_elems / 32) * sizeof(uint16_t);
+    const size_t at_c = static_cast<size_t>(first) * crow, n_c = static_cast<size_t>(n) * crow;
+    const size_t sk_c = static_cast<size_t>(first - from) * crow, all_c = static_cast<size_t>(count) * crow;
+    const size_t at_s = static_cast<size_t>(first) * srow, n_s = static_cast<size_t>(n) * srow;
+    const size_t sk_s = static_cast<size_t>(first - from) * srow, all_s = static_cast<size_t>(count) * srow;
     const size_t key = static_cast<size_t>(idx_dim_) * sizeof(float);
     const int64_t p0 = kpool_ > 0 ? first / kpool_ : 0;
     const int64_t p1 = kpool_ > 0 ? (first + n) / kpool_ : 0;
@@ -775,17 +829,31 @@ void Qwen4Exp::load_card_rows(const uint8_t* src, int64_t from, int64_t count, i
         Block& B = blocks_[static_cast<size_t>(il)];
         if (!runs(il) || B.gdn) continue;
         for (int s = 0; s < B.n_slots; ++s) {
-            ck(cudaMemcpy(reinterpret_cast<uint8_t*>(B.keys[static_cast<size_t>(s)]) + at, src + skip, bytes,
-                          cudaMemcpyHostToDevice),
-               "load rows");
-            src += all;
-            ck(cudaMemcpy(reinterpret_cast<uint8_t*>(B.vals[static_cast<size_t>(s)]) + at, src + skip, bytes,
-                          cudaMemcpyHostToDevice),
-               "load rows");
-            src += all;
+            const size_t si = static_cast<size_t>(s);
+            if (qkv) {
+                ck(cudaMemcpy(reinterpret_cast<uint8_t*>(B.k_codes[si]) + at_c, src + sk_c, n_c, cudaMemcpyHostToDevice),
+                   "load rows");
+                src += all_c;
+                ck(cudaMemcpy(reinterpret_cast<uint8_t*>(B.k_scales[si]) + at_s, src + sk_s, n_s, cudaMemcpyHostToDevice),
+                   "load rows");
+                src += all_s;
+                ck(cudaMemcpy(reinterpret_cast<uint8_t*>(B.v_codes[si]) + at_c, src + sk_c, n_c, cudaMemcpyHostToDevice),
+                   "load rows");
+                src += all_c;
+                ck(cudaMemcpy(reinterpret_cast<uint8_t*>(B.v_scales[si]) + at_s, src + sk_s, n_s, cudaMemcpyHostToDevice),
+                   "load rows");
+                src += all_s;
+            } else {
+                ck(cudaMemcpy(reinterpret_cast<uint8_t*>(B.keys[si]) + at, src + skip, bytes, cudaMemcpyHostToDevice),
+                   "load rows");
+                src += all;
+                ck(cudaMemcpy(reinterpret_cast<uint8_t*>(B.vals[si]) + at, src + skip, bytes, cudaMemcpyHostToDevice),
+                   "load rows");
+                src += all;
+            }
             if (B.has_idx) {
                 if (p1 > p0) {
-                    ck(cudaMemcpy2D(B.idx_pool[static_cast<size_t>(s)] + static_cast<size_t>(p0) * idx_dim_, key,
+                    ck(cudaMemcpy2D(B.idx_pool[si] + static_cast<size_t>(p0) * idx_dim_, key,
                                     src + static_cast<size_t>(p0 * kpool_ + kpool_ - 1 - from) * key,
                                     static_cast<size_t>(kpool_) * key, key, static_cast<size_t>(p1 - p0),
                                     cudaMemcpyHostToDevice),
@@ -905,8 +973,9 @@ const int32_t* Qwen4Exp::turns(int64_t pos, int n, int64_t* first) {
 }
 
 void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n) {
-    uint16_t* keys = B.keys[static_cast<size_t>(slot)];
-    uint16_t* vals = B.vals[static_cast<size_t>(slot)];
+    const size_t si = static_cast<size_t>(slot);
+    const bool qkv = kv_is_quant(opt_.kv_format);
+    const int kkind = kv_kind(opt_.kv_format);
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
     const long long* at = recording_ ? at_ : nullptr;
@@ -914,16 +983,24 @@ void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n) {
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
                    nullptr, axes, sections_, at ? at + 1 : nullptr);
     lin(B.wv, xn_, v_, n, xq_);
-    if (at) {
-        store_f16_at(k_, keys, n_kv_ * head_dim_, at, n, 0, st_);
-        store_f16_at(v_, vals, n_kv_ * head_dim_, at, n, 0, st_);
+    if (qkv) {
+        if (at) {
+            store_kv_q_at(k_, B.k_codes[si], B.k_scales[si], n_kv_ * head_dim_, at, n, 0, kkind, st_);
+            store_kv_q_at(v_, B.v_codes[si], B.v_scales[si], n_kv_ * head_dim_, at, n, 0, kkind, st_);
+        } else {
+            store_kv_q(k_, B.k_codes[si], B.k_scales[si], n_kv_ * head_dim_, pos, n, kkind, st_);
+            store_kv_q(v_, B.v_codes[si], B.v_scales[si], n_kv_ * head_dim_, pos, n, kkind, st_);
+        }
+    } else if (at) {
+        store_f16_at(k_, B.keys[si], n_kv_ * head_dim_, at, n, 0, st_);
+        store_f16_at(v_, B.vals[si], n_kv_ * head_dim_, at, n, 0, st_);
     } else {
-        store_f16(k_, keys, n_kv_ * head_dim_, pos, n, st_);
-        store_f16(v_, vals, n_kv_ * head_dim_, pos, n, st_);
+        store_f16(k_, B.keys[si], n_kv_ * head_dim_, pos, n, st_);
+        store_f16(v_, B.vals[si], n_kv_ * head_dim_, pos, n, st_);
     }
     if (B.has_idx) {
-        float* ring = B.idx_ring[static_cast<size_t>(slot)];
-        float* pool = B.idx_pool[static_cast<size_t>(slot)];
+        float* ring = B.idx_ring[si];
+        float* pool = B.idx_pool[si];
         lin(B.idx_k, xn_, ikr_, n, xq_);
         qwen4_idx_store_raw(ikr_, ring, ring_, idx_dim_, pos, n, st_, at);
         qwen4_idx_pool(ring, ring_, pool, fp(B.idx_k_norm), idx_dim_, n_rot_, theta_scale_, kpool_, pos, n, rms_eps_,
@@ -932,8 +1009,13 @@ void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n) {
 }
 
 void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
-    uint16_t* keys = B.keys[static_cast<size_t>(slot)];
-    uint16_t* vals = B.vals[static_cast<size_t>(slot)];
+    const size_t si = static_cast<size_t>(slot);
+    const bool qkv = kv_is_quant(opt_.kv_format);
+    const int kkind = kv_kind(opt_.kv_format);
+    const uint16_t* keys = qkv ? nullptr : B.keys[si];
+    const uint16_t* vals = qkv ? nullptr : B.vals[si];
+    const Kvq8 kq = qkv ? Kvq8{B.k_codes[si], B.k_scales[si], kkind} : Kvq8{};
+    const Kvq8 vq = qkv ? Kvq8{B.v_codes[si], B.v_scales[si], kkind} : Kvq8{};
     int64_t first_rot;
     const int32_t* axes = turns(pos, n, &first_rot);
     const long long* at = recording_ ? at_ : nullptr;
@@ -950,12 +1032,15 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
 
     if (dense_rows > 0) {
         if (dense_rows >= kStageRows) {
+            uint16_t* kw = qkv ? reinterpret_cast<uint16_t*>(q8w_) : nullptr;
+            uint16_t* vw = qkv ? kw + work_halves_ : nullptr;
             attend_batch(blas_, q_, keys, vals, pos, dense_rows, attn_score_,
                          static_cast<size_t>(chunk_) * static_cast<size_t>(n_head_) * static_cast<size_t>(dense_max_kv_),
-                         awork_, att_, head_dim_, n_head_, n_kv_, scale, st_);
+                         awork_, att_, head_dim_, n_head_, n_kv_, scale, st_, 0, 0, false, kq, vq, kw, vw,
+                         qkv ? work_halves_ : 0);
         } else {
             attend(q_, keys, vals, pos, dense_rows, attn_score_, chunk_, att_, head_dim_, n_head_, n_kv_, scale, st_,
-                   0, 0, false, at, at ? std::min(room(dense_rows), dense_max_kv_) : 0);
+                   0, 0, false, at, at ? std::min(room(dense_rows), dense_max_kv_) : 0, 0, kq, vq);
         }
     }
 
@@ -964,7 +1049,7 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
         const int m = n - first;
         const int n_top = idx_top_k_ / kpool_;
         const long long* at_tail = at ? at + 2 * first : nullptr;
-        float* pool = B.idx_pool[static_cast<size_t>(slot)];
+        float* pool = B.idx_pool[si];
         const size_t q8_row = kernels::native_q8_1_bytes(n_embd_);
         lin(B.idx_q, xn_ + static_cast<size_t>(first) * static_cast<size_t>(n_embd_), iqr_, m,
             static_cast<const uint8_t*>(xq_) + static_cast<size_t>(first) * q8_row);
@@ -984,7 +1069,7 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
         }
         const size_t q_off = static_cast<size_t>(first) * static_cast<size_t>(n_head_) * static_cast<size_t>(head_dim_);
         qwen4_attend_sparse(q_ + q_off, keys, vals, sel_, sel_stride_, n_top, kpool_, pos + first, m, att_ + q_off,
-                            head_dim_, n_head_, n_kv_, scale, st_, sparse_tmp_, at_tail);
+                            head_dim_, n_head_, n_kv_, scale, st_, sparse_tmp_, at_tail, kq, vq);
     }
 
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);

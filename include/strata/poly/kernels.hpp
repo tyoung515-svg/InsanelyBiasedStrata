@@ -74,6 +74,10 @@ void store_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t po
 /// The same from the row the card holds at `at` when the launch runs; with `ring`, a row is its number % ring.
 void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at, int rows, int ring,
                  void* stream);
+/// Quantized KV store for kind = 1 (Q8_0: n bytes/row), 2 (Q4_0: n/2 bytes/row), 3 (IQ4_NL: n/2 bytes/row).
+void store_kv_q(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, int kind, void* stream);
+void store_kv_q_at(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at, int rows, int ring,
+                   int kind, void* stream);
 /// Attention over cached latents for the tokens from position `pos`.  q: n_head * rank absorbed queries a token.
 /// The first dense_rows tokens attend to every cache row up to their own.  The others each have a list in sel
 /// (sel_stride apart): top_rows cache rows, then the rows of the pool their own position is still filling.
@@ -168,11 +172,13 @@ void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int 
                     const int32_t* axes = nullptr, int sections = 1, const long long* at = nullptr);
 /// An attention cache stored as ggml Q8_0: a row is `n` int8 codes and `n / 32` fp16 scales with
 /// `n = kv_heads * dim`, row-major (`codes[row * n + blk * 32 + j]`, `scales[row * (n / 32) + blk]`).
-/// A q8 read is active wherever `codes` is not null.  The value a block holds is
-/// `(float)codes[..] * __half2float(scales[..])` with one scale a 32-value block.
+/// A quantized KV cache read is active wherever `codes` is not null.
+/// kind: 1 = Q8_0 (1 byte/elem), 2 = Q4_0 (4-bit uniform, 0.5 byte/elem), 3 = IQ4_NL (4-bit non-linear, 0.5 byte/elem).
+/// If `codes != nullptr` and `kind == 0`, defaults to 1 (Q8_0) for backward compatibility.
 struct Kvq8 {
     const int8_t* codes = nullptr;
     const uint16_t* scales = nullptr;
+    int kind = 0;
 };
 
 /// Causal attention for the tokens from position `pos`: token t attends the rows 0 to pos + t, or with `window`
@@ -398,7 +404,8 @@ void qwen4_idx_score(const float* q, const float* pool, float* score, int score_
 size_t qwen4_sparse_work_floats(int n_head, int dim);
 void qwen4_attend_sparse(const float* q, const uint16_t* kcache, const uint16_t* vcache, const int32_t* sel,
                          int sel_stride, int n_top, int kpool, int64_t pos, int rows, float* out, int dim, int n_head,
-                         int kv_heads, float scale, void* stream, float* tmp = nullptr, const long long* at = nullptr);
+                         int kv_heads, float scale, void* stream, float* tmp = nullptr, const long long* at = nullptr,
+                         Kvq8 kq = {}, Kvq8 vq = {});
 /// Computes 4-stream mean of `r` [rows, hc, n_embd], applies weightless RMSNorm (`eps`), and stores into
 /// `dst_stack[tok, core_idx]` where `dst_stack` has layout [rows, n_core, n_embd].
 void qwen4_loop_store_summary(const float* r, float* dst_stack, int n_embd, int hc, int n_core, int core_idx, int rows,

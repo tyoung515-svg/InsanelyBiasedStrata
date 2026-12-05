@@ -527,50 +527,109 @@ __global__ void store_f16_at_kernel(const float* __restrict__ x, half* __restric
     cache[size_t(row) * n + i % n] = __float2half(x[i]);
 }
 
-// Q8_0: d = amax/127 a 32-value block; codes = clamp(rint(x/d), -127, 127); scale stored fp16.
-__global__ void store_q8_kernel(const float* __restrict__ x, int8_t* __restrict__ codes,
-                                half* __restrict__ scales, int n, int rows, int nb) {
-    const int gb = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gb >= nb * rows) return;
-    const int row = gb / nb, blk = gb % nb;
-    const float* xr = x + (size_t) row * n + blk * 32;
-    float amax = 0.f;
+// ggml IQ4_NL non-linear 4-bit centroid lookup table (exact match to ggml kvalues_iq4nl).
+__device__ __constant__ static const int8_t k_iq4nl_kv[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+__device__ __forceinline__ int iq4nl_nearest(float x) {
+    int best = 0;
+    float best_d = fabsf(x - (float) k_iq4nl_kv[0]);
 #pragma unroll
-    for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
-    const float d = amax / 127.0f;
-    const float id = d > 0.f ? 1.0f / d : 0.0f;
-    scales[(size_t) row * nb + blk] = __float2half(d);
-    int8_t* cr = codes + (size_t) row * n + blk * 32;
-#pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        float q = rintf(xr[j] * id);
-        q = fminf(fmaxf(q, -127.0f), 127.0f);
-        cr[j] = (int8_t) q;
+    for (int k = 1; k < 16; ++k) {
+        const float dk = fabsf(x - (float) k_iq4nl_kv[k]);
+        if (dk < best_d) {
+            best_d = dk;
+            best = k;
+        }
+    }
+    return best;
+}
+
+template <int QFMT>
+__device__ __forceinline__ float kv_dequant_elem(const int8_t* __restrict__ codes,
+                                                 const uint16_t* __restrict__ scales, size_t idx) {
+    const float d = __half2float(__ushort_as_half(scales[idx >> 5]));
+    if constexpr (QFMT == 1) {
+        return (float) codes[idx] * d;
+    } else if constexpr (QFMT == 2) {
+        const uint8_t b = reinterpret_cast<const uint8_t*>(codes)[idx >> 1];
+        const int nib = (idx & 1) ? (b >> 4) : (b & 0x0f);
+        return (float) (nib - 8) * d;
+    } else {
+        const uint8_t b = reinterpret_cast<const uint8_t*>(codes)[idx >> 1];
+        const int nib = (idx & 1) ? (b >> 4) : (b & 0x0f);
+        return (float) k_iq4nl_kv[nib] * d;
     }
 }
 
-// Rows from the position the card holds when the launch runs.
-__global__ void store_q8_at_kernel(const float* __restrict__ x, int8_t* __restrict__ codes,
-                                   half* __restrict__ scales, int n, int rows, int nb,
-                                   const long long* __restrict__ at, int ring) {
+// Quantize one 32-value block of floats into Q8_0 (QFMT=1), Q4_0 (QFMT=2), or IQ4_NL (QFMT=3).
+template <int QFMT>
+__device__ __forceinline__ void kv_quant_block(const float* __restrict__ xr, int8_t* __restrict__ codes,
+                                               half* __restrict__ scales, size_t row, int n, int nb, int blk) {
+    if constexpr (QFMT == 1) {
+        float amax = 0.f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
+        const float d = amax / 127.0f;
+        const float id = d > 0.f ? 1.0f / d : 0.0f;
+        scales[row * nb + blk] = __float2half(d);
+        int8_t* cr = codes + row * n + blk * 32;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            float q = rintf(xr[j] * id);
+            q = fminf(fmaxf(q, -127.0f), 127.0f);
+            cr[j] = (int8_t) q;
+        }
+    } else {
+        float amax = 0.f, vmax = 0.f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const float v = xr[j];
+            if (fabsf(v) > amax) {
+                amax = fabsf(v);
+                vmax = v;
+            }
+        }
+        const float d = (QFMT == 2) ? (vmax / -8.0f) : (vmax / -127.0f);
+        const float id = d != 0.f ? 1.0f / d : 0.0f;
+        scales[row * nb + blk] = __float2half(d);
+        uint8_t* cr = reinterpret_cast<uint8_t*>(codes) + row * (n >> 1) + blk * 16;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            int q0, q1;
+            if constexpr (QFMT == 2) {
+                q0 = max(0, min(15, (int) (xr[2 * j] * id + 8.5f)));
+                q1 = max(0, min(15, (int) (xr[2 * j + 1] * id + 8.5f)));
+            } else {
+                q0 = iq4nl_nearest(xr[2 * j] * id);
+                q1 = iq4nl_nearest(xr[2 * j + 1] * id);
+            }
+            cr[j] = (uint8_t) (q0 | (q1 << 4));
+        }
+    }
+}
+
+template <int QFMT>
+__global__ void store_kv_q_kernel(const float* __restrict__ x, int8_t* __restrict__ codes,
+                                  half* __restrict__ scales, int n, int rows, int nb, long long pos) {
+    const int gb = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gb >= nb * rows) return;
+    const int trow = gb / nb, blk = gb % nb;
+    const float* xr = x + (size_t) trow * n + blk * 32;
+    kv_quant_block<QFMT>(xr, codes, scales, (size_t) (pos + trow), n, nb, blk);
+}
+
+template <int QFMT>
+__global__ void store_kv_q_at_kernel(const float* __restrict__ x, int8_t* __restrict__ codes,
+                                     half* __restrict__ scales, int n, int rows, int nb,
+                                     const long long* __restrict__ at, int ring) {
     const int gb = blockIdx.x * blockDim.x + threadIdx.x;
     if (gb >= nb * rows) return;
     const int trow = gb / nb, blk = gb % nb;
     const long long row = ring > 0 ? (*at + trow) % ring : *at + trow;
     const float* xr = x + (size_t) trow * n + blk * 32;
-    float amax = 0.f;
-#pragma unroll
-    for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
-    const float d = amax / 127.0f;
-    const float id = d > 0.f ? 1.0f / d : 0.0f;
-    scales[(size_t) row * nb + blk] = __float2half(d);
-    int8_t* cr = codes + (size_t) row * n + blk * 32;
-#pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        float q = rintf(xr[j] * id);
-        q = fminf(fmaxf(q, -127.0f), 127.0f);
-        cr[j] = (int8_t) q;
-    }
+    kv_quant_block<QFMT>(xr, codes, scales, (size_t) row, n, nb, blk);
 }
 
 // How many cache rows token `tok` of a call from position pos attends to: every row up to its own while it is
@@ -1039,10 +1098,10 @@ __device__ __forceinline__ int attn_span(long long p, int tokens, int window, lo
 
 // The scores of the key k with N queries that lie one after the other from q, for the warp of attn_score_kernel.
 // score: where the first of them has its score of the key's row; the others lie n_keys floats apart.
-template <int N, bool Q8 = false>
+template <int N, int QFMT = 0>
 __device__ __forceinline__ void attn_scores(const float* __restrict__ q, const half* __restrict__ k,
                                             const int8_t* __restrict__ kcodes, const uint16_t* __restrict__ kscales,
-                                            float* __restrict__ score, int n_keys, int dim, float scale) {
+                                            size_t base, float* __restrict__ score, int n_keys, int dim, float scale) {
     static_assert(SCORE_VALUES == 4, "a step is four halves of the key in one read and a float4 of a query");
     const int lane = threadIdx.x % WARP;
     const float* qi[N];
@@ -1054,12 +1113,28 @@ __device__ __forceinline__ void attn_scores(const float* __restrict__ q, const h
     }
     for (int d = SCORE_VALUES * lane; d < dim; d += SCORE_VALUES * WARP) {
         float x[SCORE_VALUES];
-        if constexpr (Q8) {
-            // kcodes/kscales point at the row's (group's) first code and scale: a 32-value block holds one scale,
-            // so the step's block is (SCORE_VALUES * lane) / 32, one scale per 8 lanes of the warp.
-            const float sc = __half2float(__ushort_as_half(kscales[d / 32]));
+        if constexpr (QFMT > 0) {
+            const size_t idx0 = base + (size_t) d;
+            const float sc = __half2float(__ushort_as_half(kscales[idx0 >> 5]));
+            if constexpr (QFMT == 1) {
 #pragma unroll
-            for (int j = 0; j < SCORE_VALUES; ++j) x[j] = (float) kcodes[d + j] * sc;
+                for (int j = 0; j < SCORE_VALUES; ++j) x[j] = (float) kcodes[idx0 + j] * sc;
+            } else {
+                const uint8_t* kb = reinterpret_cast<const uint8_t*>(kcodes) + (idx0 >> 1);
+                const uint8_t b0 = kb[0], b1 = kb[1];
+                const int n0 = b0 & 0x0f, n1 = b0 >> 4, n2 = b1 & 0x0f, n3 = b1 >> 4;
+                if constexpr (QFMT == 2) {
+                    x[0] = (float) (n0 - 8) * sc;
+                    x[1] = (float) (n1 - 8) * sc;
+                    x[2] = (float) (n2 - 8) * sc;
+                    x[3] = (float) (n3 - 8) * sc;
+                } else {
+                    x[0] = (float) k_iq4nl_kv[n0] * sc;
+                    x[1] = (float) k_iq4nl_kv[n1] * sc;
+                    x[2] = (float) k_iq4nl_kv[n2] * sc;
+                    x[3] = (float) k_iq4nl_kv[n3] * sc;
+                }
+            }
         } else {
             const unsigned long long bits = *reinterpret_cast<const unsigned long long*>(k + d);
 #pragma unroll
@@ -1083,22 +1158,19 @@ __device__ __forceinline__ void attn_scores(const float* __restrict__ q, const h
 }
 
 // attn_scores() for n queries: N at a time, then what is left by halves of N.
-template <int N, bool Q8 = false>
+template <int N, int QFMT = 0>
 __device__ __forceinline__ void attn_scores_by(int n, const float* __restrict__ q, const half* __restrict__ k,
                                                const int8_t* __restrict__ kcodes, const uint16_t* __restrict__ kscales,
-                                               float* __restrict__ score, int n_keys, int dim, float scale) {
+                                               size_t base, float* __restrict__ score, int n_keys, int dim,
+                                               float scale) {
     for (; n >= N; n -= N, q += size_t(N) * dim, score += size_t(N) * n_keys)
-        attn_scores<N, Q8>(q, k, kcodes, kscales, score, n_keys, dim, scale);
-    if constexpr (N > 1) attn_scores_by<N / 2, Q8>(n, q, k, kcodes, kscales, score, n_keys, dim, scale);
+        attn_scores<N, QFMT>(q, k, kcodes, kscales, base, score, n_keys, dim, scale);
+    if constexpr (N > 1) attn_scores_by<N / 2, QFMT>(n, q, k, kcodes, kscales, base, score, n_keys, dim, scale);
 }
 
 // score[token][head][i] = scale * (q[token][head] . the key of the head's group in the i-th row of the launch's
-// span).  A warp has a row and one of the row's groups of heads.  Its threads read the key side by side,
-// SCORE_VALUES values each a step, so that a step reads one place of the cache, and the launch's tokens read it
-// once between them: the cache of a long context is what the kernel waits for.  A thread sums its products with
-// a query, for up to SCORE_QUERIES heads of a token at a time, and a query's 32 sums are added in pairs.  A
-// token gets scores for the rows of the span it does not attend as well, which the softmax leaves out.
-template <bool Q8 = false>
+// span).
+template <int QFMT = 0>
 __global__ void attn_score_kernel(const float* __restrict__ q, const half* __restrict__ kcache,
                                   float* __restrict__ score, int n_keys, int dim, int n_head, int kv_heads,
                                   long long pos, int first, int tokens, float scale, int window, int ring,
@@ -1110,15 +1182,12 @@ __global__ void attn_score_kernel(const float* __restrict__ q, const half* __res
     long long lo;
     if (key >= attn_span((at ? *at : pos) + first, tokens, window, last, &lo)) return;
     const long long row = ring > 0 ? (lo + key) % ring : lo + key;
-    // the row's key of this group: the codes use the fp16 cache's index, the scales block a 32-value block
     const size_t base = (size_t(row) * kv_heads + g) * dim;
     const half* k = kcache + base;
-    const int8_t* kc = kcodes + base;
-    const uint16_t* ks = kscales + base / 32;
     q += (size_t(first) * n_head + g * per) * dim;   // the group's heads of the launch's first token
     score += size_t(g) * per * n_keys + key;         // and their scores of the row
     for (int t = 0; t < tokens; ++t, q += size_t(n_head) * dim, score += size_t(n_head) * n_keys)
-        attn_scores_by<SCORE_QUERIES, Q8>(per, q, k, kc, ks, score, n_keys, dim, scale);
+        attn_scores_by<SCORE_QUERIES, QFMT>(per, q, k, kcodes, kscales, base, score, n_keys, dim, scale);
 }
 
 // The sums of N scores a lane holds parts of, added over the warp in the tree attn_scores() adds one score in: at
@@ -1152,7 +1221,7 @@ __device__ __forceinline__ float scores_sum(float* v, int lane, int* which) {
 // order and the same sums, but a warp has SCORE_KEYS rows of a group, and a token's queries stay in its registers
 // while it goes through them.  The other kernel read them again for every row, and passed every score's parts from lane to
 // lane on its own: those reads and moves were what it waited for.
-template <int N, int STEPS, bool Q8 = false>
+template <int N, int STEPS, int QFMT = 0>
 __global__ void __launch_bounds__(SCORE_WARPS * WARP)
 attn_score_reg_kernel(const float* __restrict__ q, const half* __restrict__ kcache, float* __restrict__ score,
                       int n_keys, int n_head, int kv_heads, long long pos, int first, int tokens, float scale,
@@ -1177,7 +1246,6 @@ attn_score_reg_kernel(const float* __restrict__ q, const half* __restrict__ kcac
         float* st = score + (size_t(t) * n_head + h) * n_keys + k0;
         long long row = ring > 0 ? (lo + k0) % ring : lo + k0;
         for (int r = 0; r < rows; ++r) {
-            // the row's key of this group: the codes use the fp16 cache's index, the scales block a 32-value block
             const size_t base = (size_t(row) * kv_heads + g) * dim;
             const half* k = kcache + base + SCORE_VALUES * lane;
             float acc[N];
@@ -1186,11 +1254,28 @@ attn_score_reg_kernel(const float* __restrict__ q, const half* __restrict__ kcac
 #pragma unroll
             for (int s = 0; s < STEPS; ++s) {
                 float x[SCORE_VALUES];
-                if constexpr (Q8) {
-                    const int off = SCORE_VALUES * lane + 128 * s;
-                    const float d = __half2float(__ushort_as_half(kscales[(base + off) / 32]));
+                if constexpr (QFMT > 0) {
+                    const size_t idx0 = base + SCORE_VALUES * lane + 128 * s;
+                    const float d = __half2float(__ushort_as_half(kscales[idx0 >> 5]));
+                    if constexpr (QFMT == 1) {
 #pragma unroll
-                    for (int j = 0; j < SCORE_VALUES; ++j) x[j] = (float) kcodes[base + off + j] * d;
+                        for (int j = 0; j < SCORE_VALUES; ++j) x[j] = (float) kcodes[idx0 + j] * d;
+                    } else {
+                        const uint8_t* kb = reinterpret_cast<const uint8_t*>(kcodes) + (idx0 >> 1);
+                        const uint8_t b0 = kb[0], b1 = kb[1];
+                        const int n0 = b0 & 0x0f, n1 = b0 >> 4, n2 = b1 & 0x0f, n3 = b1 >> 4;
+                        if constexpr (QFMT == 2) {
+                            x[0] = (float) (n0 - 8) * d;
+                            x[1] = (float) (n1 - 8) * d;
+                            x[2] = (float) (n2 - 8) * d;
+                            x[3] = (float) (n3 - 8) * d;
+                        } else {
+                            x[0] = (float) k_iq4nl_kv[n0] * d;
+                            x[1] = (float) k_iq4nl_kv[n1] * d;
+                            x[2] = (float) k_iq4nl_kv[n2] * d;
+                            x[3] = (float) k_iq4nl_kv[n3] * d;
+                        }
+                    }
                 } else {
                     const unsigned long long bits = *reinterpret_cast<const unsigned long long*>(k + 128 * s);
 #pragma unroll
@@ -1253,39 +1338,27 @@ __global__ void attn_softmax_kernel(float* score, int n_keys, long long pos, int
 // A thread's sums of attn_value_kernel for N queries: over its share of the span's rows from `row` of the cache
 // on, of a row's value with each query's weight there.  w: the weights of the lane's query; the warp's first N
 // lanes have the N queries between them.
-template <int N, bool Q8>
+template <int N, int QFMT>
 __device__ __forceinline__ void attn_values(const float* __restrict__ w, const half* __restrict__ v,
                                             const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
-                                            size_t width, size_t width_sc, long long row, int ring, int span,
+                                            size_t col_off, size_t width, long long row, int ring, int span,
                                             float* sums) {
     float acc[N];
 #pragma unroll
     for (int i = 0; i < N; ++i) acc[i] = 0.0f;
     v += size_t(row) * width;
-    if constexpr (Q8) {
-        codes += size_t(row) * width;
-        scales += size_t(row) * width_sc;
-    }
     for (int j = threadIdx.x / VALUE_DIMS; j < span; j += VALUE_SHARES) {
         float x;
-        if constexpr (Q8) x = (float) (*codes) * __half2float(__ushort_as_half(*scales));
+        if constexpr (QFMT > 0) x = kv_dequant_elem<QFMT>(codes, scales, size_t(row) * width + col_off);
         else x = __half2float(*v);
         const float weight = w[j];
 #pragma unroll
         for (int i = 0; i < N; ++i) acc[i] += __shfl_sync(0xffffffffu, weight, i) * x;
         v += VALUE_SHARES * width;
-        if constexpr (Q8) {
-            codes += VALUE_SHARES * width;
-            scales += VALUE_SHARES * width_sc;
-        }
         row += VALUE_SHARES;
         if (ring > 0 && row >= ring) {
             row -= ring;
             v -= size_t(ring) * width;
-            if constexpr (Q8) {
-                codes -= size_t(ring) * width;
-                scales -= size_t(ring) * width_sc;
-            }
         }
     }
 #pragma unroll
@@ -1293,26 +1366,18 @@ __device__ __forceinline__ void attn_values(const float* __restrict__ w, const h
 }
 
 // attn_values() for n queries, with N if no smaller power of two holds them.
-template <int N, bool Q8>
+template <int N, int QFMT>
 __device__ __forceinline__ void attn_values_for(int n, const float* __restrict__ w, const half* __restrict__ v,
                                                 const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
-                                                size_t width, size_t width_sc, long long row, int ring, int span,
+                                                size_t col_off, size_t width, long long row, int ring, int span,
                                                 float* sums) {
     if constexpr (N > 1)
         if (n <= N / 2)
-            return attn_values_for<N / 2, Q8>(n, w, v, codes, scales, width, width_sc, row, ring, span, sums);
-    attn_values<N, Q8>(w, v, codes, scales, width, width_sc, row, ring, span, sums);
+            return attn_values_for<N / 2, QFMT>(n, w, v, codes, scales, col_off, width, row, ring, span, sums);
+    attn_values<N, QFMT>(w, v, codes, scales, col_off, width, row, ring, span, sums);
 }
 
-// out[token][head][d] = sum over the rows of score[token][head][row] * the value of the head's group in that
-// row.  A block has a group of heads, VALUE_DIMS value dimensions (blockIdx.x) and up to VALUE_QUERIES of the
-// group's queries (blockIdx.y): the group's heads of the launch's first token, then of its second, and so on.
-// A thread has one of the dimensions and one of VALUE_SHARES shares of the span's rows, every VALUE_SHARES-th
-// row from its own, so that many reads of the cache are on their way at a time.  It reads a row's value once
-// for the block's queries; their weights of the row come in one read as well, a lane a query, and the warp
-// passes them around.  A token's shares are counted from its own first row and added in their order, so that it
-// comes out the same whatever tokens the launch has beside it.
-template <bool Q8 = false>
+template <int QFMT = 0>
 __global__ void attn_value_kernel(const float* __restrict__ score, const half* __restrict__ vcache,
                                   float* __restrict__ out, int n_keys, int dim, int n_head, int kv_heads,
                                   long long pos, int first, int tokens, int window, int ring, long long last,
@@ -1328,14 +1393,13 @@ __global__ void attn_value_kernel(const float* __restrict__ score, const half* _
     const long long p = (at ? *at : pos) + first;
     long long lo;
     const int span = attn_span(p, tokens, window, last, &lo);
-    // the lane's query, and for a lane past the head's last value a value to read all the same
     const int mine = q0 + min(lane % VALUE_QUERIES, live - 1);
-    const int dd = min(d, dim - 1);   // a lane past the last value reads one all the same
+    const int dd = min(d, dim - 1);
+    const size_t col_off = size_t(g) * dim + dd;
     float sums[VALUE_QUERIES];
-    attn_values_for<VALUE_QUERIES, Q8>(
+    attn_values_for<VALUE_QUERIES, QFMT>(
         live, score + (size_t(mine / per) * n_head + g * per + mine % per) * n_keys,
-        vcache + size_t(g) * dim + dd, vcodes + size_t(g) * dim + dd,
-        vscales + size_t(g) * (dim / 32) + dd / 32, size_t(kv_heads) * dim, size_t(kv_heads) * (dim / 32),
+        vcache + col_off, vcodes, vscales, col_off, size_t(kv_heads) * dim,
         ring > 0 ? (lo + s) % ring : lo + s, ring, span, sums);
     for (int i = 0; i < live; ++i) {
         long long own;   // the first row of the query's token: the thread's rows are this share of the token's
@@ -1496,7 +1560,7 @@ attn_join_kernel(const float* __restrict__ part, float* __restrict__ out, int n_
 // to lane, and so waited on the passing (Nsight Compute).  A block has TILES of the blocks of VALUE_QUERIES
 // queries, which read the cache's values once between them.  The products go in the rows' order: the sums are
 // the other kernel's to the bit.
-template <int TILES, bool Q8 = false>
+template <int TILES, int QFMT = 0>
 __global__ void __launch_bounds__(VALUE_DIMS * VALUE_SHARES)
 attn_value_t_kernel(const float* __restrict__ wt, const half* __restrict__ vcache, float* __restrict__ out, int n_keys,
                     int dim, int n_head, int kv_heads, long long pos, int first, int tokens, int window, int ring,
@@ -1513,10 +1577,8 @@ attn_value_t_kernel(const float* __restrict__ wt, const half* __restrict__ vcach
     long long lo;
     const int span = attn_span(p, tokens, window, last, &lo);
     const size_t width = size_t(kv_heads) * dim;
-    const half* v = vcache + size_t(g) * dim + min(d, dim - 1);   // a lane past the last value reads one all the same
-    // the q8 read: the codes use the fp16 cache's index, the scales a 32-value block (width / 32, one a row's block)
-    const int8_t* vc = vcodes + size_t(g) * dim + min(d, dim - 1);
-    const uint16_t* vs = vscales + size_t(g) * (dim / 32) + min(d, dim - 1) / 32;
+    const size_t col_off = size_t(g) * dim + min(d, dim - 1);
+    const half* v = vcache + col_off;
     const float* w[TILES];   // a tile past the group's last reads the block's first again, for nothing
 #pragma unroll
     for (int t = 0; t < TILES; ++t)
@@ -1529,8 +1591,8 @@ attn_value_t_kernel(const float* __restrict__ wt, const half* __restrict__ vcach
     long long row = ring > 0 ? (lo + s) % ring : lo + s;
     for (int j = s; j < span; j += VALUE_SHARES) {
         float x;
-        if constexpr (Q8)
-            x = (float) vc[size_t(row) * width] * __half2float(__ushort_as_half(vs[size_t(row) * (width / 32)]));
+        if constexpr (QFMT > 0)
+            x = kv_dequant_elem<QFMT>(vcodes, vscales, size_t(row) * width + col_off);
         else
             x = __half2float(v[size_t(row) * width]);
 #pragma unroll
@@ -2290,22 +2352,61 @@ void store_f16_at(const float* x, uint16_t* cache, int n, const long long* at, i
     store_f16_at_kernel<<<grid(size_t(n) * rows, 256), 256, 0, cs(stream)>>>(x, (half*) cache, n, rows, at, ring);
 }
 
-void store_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, void* stream) {
-    if ((n & 31) != 0) throw std::invalid_argument("store_q8: n is not a multiple of 32");
+void store_kv_q(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, int kind,
+                void* stream) {
+    if ((n & 31) != 0) throw std::invalid_argument("store_kv_q: n is not a multiple of 32");
     const int nb = n >> 5;
     const size_t all = (size_t) nb * rows;
     if (!all) return;
-    store_q8_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes + (size_t) pos * n,
-                                                            (half*) scales + (size_t) pos * nb, n, rows, nb);
+    switch (kind) {
+    case 1:
+        store_kv_q_kernel<1><<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes, (half*) scales, n, rows, nb,
+                                                                     (long long) pos);
+        break;
+    case 2:
+        store_kv_q_kernel<2><<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes, (half*) scales, n, rows, nb,
+                                                                     (long long) pos);
+        break;
+    case 3:
+        store_kv_q_kernel<3><<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes, (half*) scales, n, rows, nb,
+                                                                     (long long) pos);
+        break;
+    default:
+        throw std::invalid_argument("store_kv_q: unknown KV format kind");
+    }
+}
+
+void store_kv_q_at(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at, int rows, int ring,
+                   int kind, void* stream) {
+    if ((n & 31) != 0) throw std::invalid_argument("store_kv_q_at: n is not a multiple of 32");
+    const int nb = n >> 5;
+    const size_t all = (size_t) nb * rows;
+    if (!all) return;
+    switch (kind) {
+    case 1:
+        store_kv_q_at_kernel<1><<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes, (half*) scales, n, rows, nb, at,
+                                                                        ring);
+        break;
+    case 2:
+        store_kv_q_at_kernel<2><<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes, (half*) scales, n, rows, nb, at,
+                                                                        ring);
+        break;
+    case 3:
+        store_kv_q_at_kernel<3><<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes, (half*) scales, n, rows, nb, at,
+                                                                        ring);
+        break;
+    default:
+        throw std::invalid_argument("store_kv_q_at: unknown KV format kind");
+    }
+}
+
+void store_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, void* stream) {
+    store_kv_q(x, codes, scales, n, pos, rows, 1, stream);
 }
 
 void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at, int rows, int ring,
                  void* stream) {
-    if ((n & 31) != 0) throw std::invalid_argument("store_q8_at: n is not a multiple of 32");
-    const int nb = n >> 5;
-    const size_t all = (size_t) nb * rows;
-    if (!all) return;
-    store_q8_at_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes, (half*) scales, n, rows, nb, at, ring);
+    store_kv_q_at(x, codes, scales, n, at, rows, ring, 1, stream);
 }
 
 void dsa_attend(void* blas, const float* q, const uint16_t* cache, const int32_t* sel, int sel_stride, int top_rows,
@@ -2455,7 +2556,9 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
         throw std::invalid_argument("attend: queries and keys are read four values at a time");
     const long long last = whole ? pos + rows - 1 : -1;
     const int per = n_head / kv_heads;
-    const bool kq = kq8.codes != nullptr, vq = vq8.codes != nullptr;
+    const int kq_fmt = kq8.codes ? (kq8.kind ? kq8.kind : 1) : 0;
+    const int vq_fmt = vq8.codes ? (vq8.kind ? vq8.kind : 1) : 0;
+    const bool kq = kq_fmt != 0, vq = vq_fmt != 0;
     // attn_split_kernel, where score has room for every block's sums at the longest the call can attend
     const int most = grid(size_t(at ? room : pos + rows), SPLIT_KEYS);
     if (dim == 64 && per == 4 && window == 0 && ring == 0 && !whole && !kq && !vq &&
@@ -2483,83 +2586,82 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
                                                                         window, ring, last, at, kq8.codes,
                                                                         kq8.scales);
         };
-        // The queries in registers where a head has 128, 256 or 512 values and a group 4 or 8 heads.  With fewer
-        // heads a group the cache is the most of what is read and the other kernel is as fast.  A q8 key cache
-        // takes the same kernel the fp16 cache does, which reads it as Q8_0.
-        if (per % 4 == 0 && dim == 128) {
-            if (kq) reg(attn_score_reg_kernel<4, 1, true>);
-            else reg(attn_score_reg_kernel<4, 1, false>);
-        } else if (per % 8 == 0 && dim == 256) {
-            if (kq) reg(attn_score_reg_kernel<8, 2, true>);
-            else reg(attn_score_reg_kernel<8, 2, false>);
-        } else if (per % 4 == 0 && dim == 256) {
-            if (kq) reg(attn_score_reg_kernel<4, 2, true>);
-            else reg(attn_score_reg_kernel<4, 2, false>);
-        } else if (per % 4 == 0 && dim == 512) {
-            if (kq) reg(attn_score_reg_kernel<4, 4, true>);
-            else reg(attn_score_reg_kernel<4, 4, false>);
-        } else if (kq)
-            attn_score_kernel<true><<<grid(size_t(keys) * kv_heads, SCORE_WARPS), threads, 0, cs(stream)>>>(
-                q, (const half*) kcache, score, keys, dim, n_head, kv_heads, (long long) pos, first, c, scale,
-                window, ring, last, at, kq8.codes, kq8.scales);
-        else
-            attn_score_kernel<false><<<grid(size_t(keys) * kv_heads, SCORE_WARPS), threads, 0, cs(stream)>>>(
-                q, (const half*) kcache, score, keys, dim, n_head, kv_heads, (long long) pos, first, c, scale,
-                window, ring, last, at);
-        // the weights as attn_value_t_kernel reads them, behind the scores where the buffer has room for them.
-        // A q8 value cache takes the same value kernel the fp16 cache does, which reads it as Q8_0.
+        const auto dispatch_score = [&](auto fmt_tag) {
+            constexpr int F = decltype(fmt_tag)::value;
+            if (per % 4 == 0 && dim == 128) reg(attn_score_reg_kernel<4, 1, F>);
+            else if (per % 8 == 0 && dim == 256) reg(attn_score_reg_kernel<8, 2, F>);
+            else if (per % 4 == 0 && dim == 256) reg(attn_score_reg_kernel<4, 2, F>);
+            else if (per % 4 == 0 && dim == 512) reg(attn_score_reg_kernel<4, 4, F>);
+            else
+                attn_score_kernel<F><<<grid(size_t(keys) * kv_heads, SCORE_WARPS), threads, 0, cs(stream)>>>(
+                    q, (const half*) kcache, score, keys, dim, n_head, kv_heads, (long long) pos, first, c, scale,
+                    window, ring, last, at, kq8.codes, kq8.scales);
+        };
+        switch (kq_fmt) {
+        case 0: dispatch_score(std::integral_constant<int, 0>{}); break;
+        case 1: dispatch_score(std::integral_constant<int, 1>{}); break;
+        case 2: dispatch_score(std::integral_constant<int, 2>{}); break;
+        case 3: dispatch_score(std::integral_constant<int, 3>{}); break;
+        default: throw std::invalid_argument("attend: unknown K cache format");
+        }
         const int blocks = grid(c * per, VALUE_QUERIES);
         float* wt = per >= 4 && size_t(kv_heads) * blocks * VALUE_QUERIES <= size_t(chunk - c) * n_head
                         ? score + size_t(c) * n_head * keys : nullptr;
         attn_softmax_kernel<<<dim3(n_head, c), 256, 0, cs(stream)>>>(score, keys, (long long) pos, first, c, window,
                                                                     last, at, wt, per);
-        // Two blocks of queries a launch block read the values half as often, where the launch still has
-        // blocks for most of the card's 36 multiprocessors: for Qwen3.6's two tokens they are half as many and
-        // slower, for three or four tokens and for Gemma 4's full layers faster.
         const int dims = grid(dim, VALUE_DIMS);
-        if (wt && blocks > 1 && kv_heads * dims * grid(blocks, 2) >= 32) {
-            if (vq)
-                attn_value_t_kernel<2, true><<<dim3(kv_heads * dims, grid(blocks, 2)), VALUE_DIMS * VALUE_SHARES,
-                                               0, cs(stream)>>>(wt, (const half*) vcache, out, keys, dim, n_head,
-                                                                kv_heads, (long long) pos, first, c, window, ring, last,
-                                                                at, vq8.codes, vq8.scales);
-            else
-                attn_value_t_kernel<2, false><<<dim3(kv_heads * dims, grid(blocks, 2)), VALUE_DIMS * VALUE_SHARES,
-                                                0, cs(stream)>>>(wt, (const half*) vcache, out, keys, dim, n_head,
-                                                                 kv_heads, (long long) pos, first, c, window, ring, last,
-                                                                 at);
-        } else if (wt) {
-            if (vq)
-                attn_value_t_kernel<1, true><<<dim3(kv_heads * dims, blocks), VALUE_DIMS * VALUE_SHARES, 0,
-                                               cs(stream)>>>(wt, (const half*) vcache, out, keys, dim, n_head,
-                                                             kv_heads, (long long) pos, first, c, window, ring, last,
-                                                             at, vq8.codes, vq8.scales);
-            else
-                attn_value_t_kernel<1, false><<<dim3(kv_heads * dims, blocks), VALUE_DIMS * VALUE_SHARES, 0,
-                                                cs(stream)>>>(wt, (const half*) vcache, out, keys, dim, n_head,
-                                                              kv_heads, (long long) pos, first, c, window, ring,
-                                                              last, at);
-        } else if (vq)
-            attn_value_kernel<true><<<dim3(kv_heads * dims, blocks), VALUE_DIMS * VALUE_SHARES, 0, cs(stream)>>>(
-                score, (const half*) vcache, out, keys, dim, n_head, kv_heads, (long long) pos, first, c, window, ring,
-                last, at, vq8.codes, vq8.scales);
-        else
-            attn_value_kernel<false><<<dim3(kv_heads * dims, blocks), VALUE_DIMS * VALUE_SHARES, 0,
-                                      cs(stream)>>>(score, (const half*) vcache, out, keys, dim, n_head, kv_heads,
-                                                    (long long) pos, first, c, window, ring, last, at);
+        const auto dispatch_val = [&](auto fmt_tag) {
+            constexpr int F = decltype(fmt_tag)::value;
+            if (wt && blocks > 1 && kv_heads * dims * grid(blocks, 2) >= 32) {
+                attn_value_t_kernel<2, F><<<dim3(kv_heads * dims, grid(blocks, 2)), VALUE_DIMS * VALUE_SHARES, 0,
+                                            cs(stream)>>>(wt, (const half*) vcache, out, keys, dim, n_head, kv_heads,
+                                                          (long long) pos, first, c, window, ring, last, at,
+                                                          vq8.codes, vq8.scales);
+            } else if (wt) {
+                attn_value_t_kernel<1, F><<<dim3(kv_heads * dims, blocks), VALUE_DIMS * VALUE_SHARES, 0,
+                                            cs(stream)>>>(wt, (const half*) vcache, out, keys, dim, n_head, kv_heads,
+                                                          (long long) pos, first, c, window, ring, last, at,
+                                                          vq8.codes, vq8.scales);
+            } else {
+                attn_value_kernel<F><<<dim3(kv_heads * dims, blocks), VALUE_DIMS * VALUE_SHARES, 0, cs(stream)>>>(
+                    score, (const half*) vcache, out, keys, dim, n_head, kv_heads, (long long) pos, first, c, window,
+                    ring, last, at, vq8.codes, vq8.scales);
+            }
+        };
+        switch (vq_fmt) {
+        case 0: dispatch_val(std::integral_constant<int, 0>{}); break;
+        case 1: dispatch_val(std::integral_constant<int, 1>{}); break;
+        case 2: dispatch_val(std::integral_constant<int, 2>{}); break;
+        case 3: dispatch_val(std::integral_constant<int, 3>{}); break;
+        default: throw std::invalid_argument("attend: unknown V cache format");
+        }
     }
 }
 
-// The rows of a q8_0 cache a batch product is about to read, dequantized into the fp16 workspace it reads
-// instead: out[r * width + i] = (float)codes[row + r][i] * __half2float(scales[row + r][i / 32]).  blockIdx.y is
-// the row of the block (blockIdx.x the columns).  A block never wraps a ring: it ends where a ring starts over.
-__global__ void dequant_q8_kernel(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
-                                  half* __restrict__ out, int width, long long row) {
+template <int QFMT>
+__global__ void dequant_kv_q_kernel(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
+                                    half* __restrict__ out, int width, long long row) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) return;
-    const size_t r = (size_t) (row + blockIdx.y), at = r * width;
-    const float d = __half2float(__ushort_as_half(scales[r * (width >> 5) + (i >> 5)]));
-    out[(size_t) blockIdx.y * width + i] = __float2half((float) codes[at + i] * d);
+    const size_t r = (size_t) (row + blockIdx.y);
+    out[(size_t) blockIdx.y * width + i] = __float2half(kv_dequant_elem<QFMT>(codes, scales, r * width + i));
+}
+
+static void launch_dequant_kv_q(const Kvq8& kv, half* out, int width, int m, long long row, void* stream) {
+    const int fmt = kv.kind ? kv.kind : 1;
+    switch (fmt) {
+    case 1:
+        dequant_kv_q_kernel<1><<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(kv.codes, kv.scales, out, width, row);
+        break;
+    case 2:
+        dequant_kv_q_kernel<2><<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(kv.codes, kv.scales, out, width, row);
+        break;
+    case 3:
+        dequant_kv_q_kernel<3><<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(kv.codes, kv.scales, out, width, row);
+        break;
+    default:
+        throw std::invalid_argument("attend_batch: unknown quantized KV format");
+    }
 }
 
 size_t attend_split_floats(int chunk, int n_head, int max_rows, int dim) {
@@ -2623,13 +2725,9 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             const long long row = ring > 0 ? (lo0 + k0) % ring : lo0 + k0;
             m = (int) std::min<long long>(std::min(block, n_keys - k0), ring > 0 ? ring - row : n_keys);
             if ((kq || vq) && m > work_rows) m = work_rows;   // the workspace's rows cap the block
-            // a q8 cache's rows are dequantized into the workspace the products read as an fp16 cache
-            if (kq)
-                dequant_q8_kernel<<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(kq8.codes, kq8.scales,
-                                                                                     (half*) kwork, width, row);
-            if (vq)
-                dequant_q8_kernel<<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(vq8.codes, vq8.scales,
-                                                                                     (half*) vwork, width, row);
+            // a quantized cache's rows are dequantized into the workspace the products read as an fp16 cache
+            if (kq) launch_dequant_kv_q(kq8, (half*) kwork, width, m, row, stream);
+            if (vq) launch_dequant_kv_q(vq8, (half*) vwork, width, m, row, stream);
             const half* krow = kq ? (const half*) kwork : (const half*) kcache + size_t(row) * width;
             const half* vrow = vq ? (const half*) vwork : (const half*) vcache + size_t(row) * width;
             // A product a group: its heads' queries of every token of the chunk against the group's keys.  cuBLAS

@@ -1052,8 +1052,8 @@ void usage() {
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
-                 "  --kv fmt               the K and V attention caches' format: fp16 (default, unchanged) or q8_0\n"
-                 "                         (ggml Q8_0 blocks: half the KV VRAM, slightly different answers); opt-in\n"
+                 "  --kv fmt               the K and V attention caches' format: fp16 (default), q8_0, q4_0, or\n"
+                 "                         iq4_nl (quantized 32-value blocks: ~1.9x to ~3.6x less KV VRAM); opt-in\n"
                  "  --expert-swaps N       while an answer is written, up to N experts it keeps using are on their way\n"
                  "                         into VRAM, in place of cached ones it uses less (default 64, 0 = the cache\n"
                  "                         stays as it was loaded)\n"
@@ -1151,10 +1151,13 @@ int main(int argc, char** argv) {
         else if (a == "--kv-whole") o.kv_grow = false;
         else if (a == "--kv") {
             const std::string fmt = val();
-            if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
-            else if (fmt == "q8_0") o.kv_format = KvFmt::kQ8_0;
+            if (fmt == "fp16" || fmt == "f16") o.kv_format = KvFmt::kFp16;
+            else if (fmt == "q8_0" || fmt == "q8") o.kv_format = KvFmt::kQ8_0;
+            else if (fmt == "q4_0" || fmt == "q4") o.kv_format = KvFmt::kQ4_0;
+            else if (fmt == "iq4_nl" || fmt == "iq4nl") o.kv_format = KvFmt::kIQ4_NL;
             else {
-                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16 or q8_0)\n", fmt.c_str());
+                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, or iq4_nl)\n",
+                             fmt.c_str());
                 std::exit(2);
             }
         }

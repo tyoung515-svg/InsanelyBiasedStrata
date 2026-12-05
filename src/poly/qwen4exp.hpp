@@ -100,6 +100,10 @@ private:
         Dev idx_q, idx_k, idx_q_norm, idx_k_norm;
         std::vector<uint16_t*> keys;    ///< per-pass slot: max_context * n_kv_ * head_dim_, fp16
         std::vector<uint16_t*> vals;    ///< per-pass slot: max_context * n_kv_ * head_dim_, fp16
+        std::vector<int8_t*> k_codes;   ///< per-pass slot: quantized K codes (Q8_0/Q4_0/IQ4_NL)
+        std::vector<uint16_t*> k_scales;///< per-pass slot: quantized K fp16 scales (n_kv_ * head_dim_ / 32)
+        std::vector<int8_t*> v_codes;   ///< per-pass slot: quantized V codes (Q8_0/Q4_0/IQ4_NL)
+        std::vector<uint16_t*> v_scales;///< per-pass slot: quantized V fp16 scales (n_kv_ * head_dim_ / 32)
         std::vector<float*> idx_pool;   ///< per-pass slot: (max_context / kpool_) * idx_dim_, fp32
         std::vector<float*> idx_ring;   ///< per-pass slot: ring_ * idx_dim_, fp32
 
@@ -190,7 +194,8 @@ private:
 
     // Device scratch (QSA)
     float *qg_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *v_ = nullptr;
-    float *att_ = nullptr, *attn_score_ = nullptr, *awork_ = nullptr;
+    float *att_ = nullptr, *attn_score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr;
+    size_t work_halves_ = 0;
     float *ikr_ = nullptr, *iqr_ = nullptr, *iq_ = nullptr, *idx_score_ = nullptr, *sparse_tmp_ = nullptr;
     int32_t* sel_ = nullptr;
     float* sg_ = nullptr;

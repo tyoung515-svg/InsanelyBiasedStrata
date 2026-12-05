@@ -9,6 +9,7 @@ A fork of [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) (which 
   - **Looped-depth (`qwen4exp_loop`):** runs core layers `[12, 28)` twice (`T=2`, 56 virtual layers) with isolated per-pass GDN/QSA caches, normalized-summary cross-pass depth attention (`loop_mix`), and rank-64 forget/gain gates.
   - **4-stream MTP speculative drafting (`--draft-model`):** runs `blk.40` (e.g., `mtp-Qwen4-35B-A3B-Q8_0.gguf`) 100% on GPU inside a **single CUDA graph launch**.
   - **Native Qwen4 Vision (`--mmproj`):** supports `qwen3vl_merger` (`mmproj-F16.gguf`) with 3D IMRoPE axes and `<|image_pad|>` PLE handling, encoded on CPU (0 VRAM) with a 64-image row cache.
+  - **Quantized KV cache (`--kv fp16|q8_0|q4_0|iq4_nl`):** native dense + QSA sparse + cuBLAS prefill + save/load support for `q8_0` (~1.9× less KV VRAM), `q4_0` (~3.6× less KV VRAM), and Gaussian-optimal `iq4_nl` (~3.6× less KV VRAM) on `qwen4exp`, `qwen4exp_loop`, and `qwen35moe`.
 - **Per-layer GPU MoE (`moe_card`) + Contiguous Segment CUDA Graphs (`engine.cpp`)**:
   - Removes the all-or-nothing `all_cached()` gate so every layer whose routed experts fit in VRAM runs GPU-only routing + `native_mmvq_ids` with zero host syncs, even when a few prelude layers spill to CPU (`follow()` protects full-VRAM layers from eviction).
   - Fuses any contiguous run of full-VRAM layers (e.g., 54 consecutive virtual layers on En-Sane 35B, including both looped core passes) into **one single `cudaGraphLaunch()`**.
@@ -43,11 +44,11 @@ Serve **En-Sane 35B (`qwen4exp_loop`)** or stock **Qwen4-35B-A3B (`qwen4exp`)** 
   --alias ensane-35b-heal-small --host 127.0.0.1 --port 8094 --jinja `
   -- --model path\to\En-Sane-heal-Small.gguf `
      --draft-model path\to\mtp-Qwen4-35B-A3B-Q8_0.gguf --draft-vocab 65536 `
-     --max-context 65536 --prompt-batch 256 --stage-mib 384 `
+     --kv q8_0 --max-context 65536 --prompt-batch 256 --stage-mib 384 `
      --vram-reserve-mib 256 --conversation-cache-mib 2048
 ```
 
-*(For stock split-shard `Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf`, pass shard 1 to both `-m` and `--model` with the same `--mmproj` and `--draft-model` flags.)*
+*(For stock split-shard `Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf`, pass shard 1 to both `-m` and `--model` with the same `--mmproj`, `--draft-model`, and `--kv q8_0|q4_0|iq4_nl` flags.)*
 
 Serve a **`bailingmoe3` / `bailingmoe3_loop`** GGUF:
 

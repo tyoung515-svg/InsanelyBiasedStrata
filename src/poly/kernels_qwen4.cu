@@ -293,16 +293,46 @@ __global__ void qwen4_idx_score_kernel(const float* __restrict__ q, const float*
 constexpr int kSparseSplits = 32;
 constexpr int kSparseSplitMaxRows = 8;
 
+__device__ __constant__ static const int8_t k_q4_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+template <int QFMT>
+__device__ __forceinline__ float qwen4_kv_load(const half* __restrict__ fp16_cache,
+                                               const int8_t* __restrict__ codes,
+                                               const uint16_t* __restrict__ scales, size_t idx) {
+    if constexpr (QFMT == 0) {
+        return __half2float(fp16_cache[idx]);
+    } else {
+        const float d = __half2float(__ushort_as_half(scales[idx >> 5]));
+        if constexpr (QFMT == 1) {
+            return (float) codes[idx] * d;
+        } else if constexpr (QFMT == 2) {
+            const uint8_t b = reinterpret_cast<const uint8_t*>(codes)[idx >> 1];
+            const int nib = (idx & 1) ? (b >> 4) : (b & 0x0f);
+            return (float) (nib - 8) * d;
+        } else {
+            const uint8_t b = reinterpret_cast<const uint8_t*>(codes)[idx >> 1];
+            const int nib = (idx & 1) ? (b >> 4) : (b & 0x0f);
+            return (float) k_q4_iq4nl[nib] * d;
+        }
+    }
+}
+
 // Shared-KV multi-head split-KV sparse GQA attention.
 // One block handles all `G = n_head / kv_heads` query heads sharing KV head `g`, for one split `sp` of token `t`.
 // Each KV row is loaded ONCE and reused across all G query heads!
-template <int G>
+template <int G, int QFMT = 0>
 __global__ void qwen4_attend_sparse_group_kernel(const float* __restrict__ q, const half* __restrict__ kcache,
                                                  const half* __restrict__ vcache, const int32_t* __restrict__ sel,
                                                  int sel_stride, int n_top, int kpool, long long pos,
                                                  float* __restrict__ out, float* __restrict__ part_buf, int dim,
                                                  int n_head, int kv_heads, int n_splits, float scale,
-                                                 const long long* __restrict__ at_dev) {
+                                                 const long long* __restrict__ at_dev,
+                                                 const int8_t* __restrict__ kcodes = nullptr,
+                                                 const uint16_t* __restrict__ kscales = nullptr,
+                                                 const int8_t* __restrict__ vcodes = nullptr,
+                                                 const uint16_t* __restrict__ vscales = nullptr) {
     __shared__ float s_part[G][8];
     const int g = blockIdx.x / n_splits;
     const int sp = blockIdx.x % n_splits;
@@ -332,8 +362,9 @@ __global__ void qwen4_attend_sparse_group_kernel(const float* __restrict__ q, co
 
     for (int j = j0; j < j1; ++j) {
         const size_t row = size_t(srow[j]);
-        const float kd = __half2float(kcache[row * kv_stride + g_off]);
-        const float vd = __half2float(vcache[row * kv_stride + g_off]);
+        const size_t idx = row * kv_stride + g_off;
+        const float kd = qwen4_kv_load<QFMT>(kcache, kcodes, kscales, idx);
+        const float vd = qwen4_kv_load<QFMT>(vcache, vcodes, vscales, idx);
 #pragma unroll
         for (int k = 0; k < G; ++k) {
             float v = warp_sum(qd[k] * kd);
@@ -406,11 +437,16 @@ __global__ void qwen4_attend_sparse_reduce_kernel(const float* __restrict__ part
 }
 
 // Generic fallback for any G not specialized above.
+template <int QFMT = 0>
 __global__ void qwen4_attend_sparse_kernel(const float* __restrict__ q, const half* __restrict__ kcache,
                                            const half* __restrict__ vcache, const int32_t* __restrict__ sel,
                                            int sel_stride, int n_top, int kpool, long long pos, float* __restrict__ out,
                                            int dim, int n_head, int kv_heads, float scale,
-                                           const long long* __restrict__ at_dev) {
+                                           const long long* __restrict__ at_dev,
+                                           const int8_t* __restrict__ kcodes = nullptr,
+                                           const uint16_t* __restrict__ kscales = nullptr,
+                                           const int8_t* __restrict__ vcodes = nullptr,
+                                           const uint16_t* __restrict__ vscales = nullptr) {
     __shared__ float part[8];
     const int h = blockIdx.x;
     const int t = blockIdx.y;
@@ -428,12 +464,13 @@ __global__ void qwen4_attend_sparse_kernel(const float* __restrict__ q, const ha
     float acc = 0.0f;
     for (int j = 0; j < n_sel; ++j) {
         const size_t row = size_t(srow[j]);
-        const float kd = __half2float(kcache[row * kv_stride + g_off]);
+        const size_t idx = row * kv_stride + g_off;
+        const float kd = qwen4_kv_load<QFMT>(kcache, kcodes, kscales, idx);
         const float dot = block_sum(qd * kd, part) * scale;
         const float new_mx = fmaxf(mx, dot);
         const float alpha = expf(mx - new_mx);
         const float w = expf(dot - new_mx);
-        const float vd = __half2float(vcache[row * kv_stride + g_off]);
+        const float vd = qwen4_kv_load<QFMT>(vcache, vcodes, vscales, idx);
         sum = sum * alpha + w;
         acc = acc * alpha + w * vd;
         mx = new_mx;
@@ -561,7 +598,7 @@ size_t qwen4_sparse_work_floats(int n_head, int dim) {
 
 void qwen4_attend_sparse(const float* q, const uint16_t* kcache, const uint16_t* vcache, const int32_t* sel,
                          int sel_stride, int n_top, int kpool, int64_t pos, int rows, float* out, int dim, int n_head,
-                         int kv_heads, float scale, void* stream, float* tmp, const long long* at) {
+                         int kv_heads, float scale, void* stream, float* tmp, const long long* at, Kvq8 kq, Kvq8 vq) {
     if (rows <= 0) return;
     if (dim <= 0 || dim > 256 || dim % kWarp != 0)
         throw std::invalid_argument("qwen4_attend_sparse: dim must be a multiple of 32 up to 256");
@@ -569,22 +606,36 @@ void qwen4_attend_sparse(const float* q, const uint16_t* kcache, const uint16_t*
     const int n_splits = (tmp != nullptr && rows <= kSparseSplitMaxRows) ? kSparseSplits : 1;
     const half* kc = reinterpret_cast<const half*>(kcache);
     const half* vc = reinterpret_cast<const half*>(vcache);
-    auto launch = [&](auto tag) {
-        constexpr int G = decltype(tag)::value;
-        qwen4_attend_sparse_group_kernel<G><<<dim3(kv_heads * n_splits, rows), dim, 0, cs(stream)>>>(
-            q, kc, vc, sel, sel_stride, n_top, kpool, (long long) pos, out, tmp, dim, n_head, kv_heads, n_splits,
-            scale, at);
-        if (n_splits > 1) {
-            qwen4_attend_sparse_reduce_kernel<<<dim3(n_head, rows), dim, 0, cs(stream)>>>(
-                tmp, out, dim, n_head, n_splits);
-        }
+    const int kq_fmt = kq.codes ? (kq.kind ? kq.kind : 1) : 0;
+    const int vq_fmt = vq.codes ? (vq.kind ? vq.kind : 1) : 0;
+    if (kq_fmt != vq_fmt) throw std::invalid_argument("qwen4_attend_sparse: K and V cache formats must match");
+    auto dispatch_fmt = [&](auto fmt_tag) {
+        constexpr int F = decltype(fmt_tag)::value;
+        auto launch = [&](auto g_tag) {
+            constexpr int G = decltype(g_tag)::value;
+            qwen4_attend_sparse_group_kernel<G, F><<<dim3(kv_heads * n_splits, rows), dim, 0, cs(stream)>>>(
+                q, kc, vc, sel, sel_stride, n_top, kpool, (long long) pos, out, tmp, dim, n_head, kv_heads, n_splits,
+                scale, at, kq.codes, kq.scales, vq.codes, vq.scales);
+            if (n_splits > 1) {
+                qwen4_attend_sparse_reduce_kernel<<<dim3(n_head, rows), dim, 0, cs(stream)>>>(
+                    tmp, out, dim, n_head, n_splits);
+            }
+        };
+        if (per == 8) { launch(std::integral_constant<int, 8>{}); return; }
+        if (per == 4) { launch(std::integral_constant<int, 4>{}); return; }
+        if (per == 2) { launch(std::integral_constant<int, 2>{}); return; }
+        if (per == 1) { launch(std::integral_constant<int, 1>{}); return; }
+        qwen4_attend_sparse_kernel<F><<<dim3(n_head, rows), dim, 0, cs(stream)>>>(
+            q, kc, vc, sel, sel_stride, n_top, kpool, (long long) pos, out, dim, n_head, kv_heads, scale, at,
+            kq.codes, kq.scales, vq.codes, vq.scales);
     };
-    if (per == 8) { launch(std::integral_constant<int, 8>{}); return; }
-    if (per == 4) { launch(std::integral_constant<int, 4>{}); return; }
-    if (per == 2) { launch(std::integral_constant<int, 2>{}); return; }
-    if (per == 1) { launch(std::integral_constant<int, 1>{}); return; }
-    qwen4_attend_sparse_kernel<<<dim3(n_head, rows), dim, 0, cs(stream)>>>(
-        q, kc, vc, sel, sel_stride, n_top, kpool, (long long) pos, out, dim, n_head, kv_heads, scale, at);
+    switch (kq_fmt) {
+    case 0: dispatch_fmt(std::integral_constant<int, 0>{}); break;
+    case 1: dispatch_fmt(std::integral_constant<int, 1>{}); break;
+    case 2: dispatch_fmt(std::integral_constant<int, 2>{}); break;
+    case 3: dispatch_fmt(std::integral_constant<int, 3>{}); break;
+    default: throw std::invalid_argument("qwen4_attend_sparse: unknown KV format");
+    }
 }
 
 void qwen4_loop_store_summary(const float* r, float* dst_stack, int n_embd, int hc, int n_core, int core_idx, int rows,

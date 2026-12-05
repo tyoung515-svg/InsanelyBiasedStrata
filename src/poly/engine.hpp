@@ -36,8 +36,12 @@ namespace strata::poly {
 class Shards;
 struct Likeliest;
 
-/// The attention caches' storing format: fp16 (default) or ggml Q8_0; opt-in via --kv.
-enum class KvFmt { kFp16 = 0, kQ8_0 = 1 };
+/// The attention caches' storing format: fp16 (default) or quantized (Q8_0, Q4_0, IQ4_NL); opt-in via --kv.
+enum class KvFmt { kFp16 = 0, kQ8_0 = 1, kQ4_0 = 2, kIQ4_NL = 3 };
+
+inline bool kv_is_quant(KvFmt f) { return f != KvFmt::kFp16; }
+inline int kv_kind(KvFmt f) { return static_cast<int>(f); }
+inline size_t kv_codes_bytes(KvFmt f, size_t elems) { return f == KvFmt::kQ8_0 ? elems : elems / 2; }
 
 struct Options {
     std::string model;

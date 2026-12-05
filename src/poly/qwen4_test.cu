@@ -434,12 +434,164 @@ void test_qsa_and_loop() {
     cudaFree(d_vc); cudaFree(d_r); cudaFree(d_stk);
 }
 
+static void test_kv_quant() {
+    std::mt19937 rng(777);
+    std::normal_distribution<float> ndist(0.0f, 1.0f);
+    const int seq_len = 24, kv_heads = 2, n_head = 16, head_dim = 256, kpool = 4, n_top = 4;
+    const int kv_width = kv_heads * head_dim;
+    const float attn_scale = 1.0f / std::sqrt(float(head_dim));
+    static constexpr int8_t kIQ4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+    std::vector<float> kf(seq_len * kv_width), vf(seq_len * kv_width), qf(n_head * head_dim);
+    for (auto& v : kf) v = ndist(rng);
+    for (auto& v : vf) v = ndist(rng);
+    for (auto& v : qf) v = ndist(rng) * 0.5f;
+
+    std::vector<int32_t> sel(n_top * kpool + (seq_len % kpool));
+    for (size_t i = 0; i < sel.size(); ++i) sel[i] = static_cast<int32_t>(i);
+
+    float *d_kf, *d_vf, *d_q, *d_score, *d_out, *d_tmp;
+    int32_t* d_sel;
+    ck(cudaMalloc(&d_kf, kf.size() * 4), "m");
+    ck(cudaMalloc(&d_vf, vf.size() * 4), "m");
+    ck(cudaMalloc(&d_q, qf.size() * 4), "m");
+    ck(cudaMalloc(&d_score, n_head * seq_len * 4 * 4), "m");
+    ck(cudaMalloc(&d_out, qf.size() * 4), "m");
+    ck(cudaMalloc(&d_tmp, qwen4_sparse_work_floats(n_head, head_dim) * 4), "m");
+    ck(cudaMalloc(&d_sel, sel.size() * 4), "m");
+    ck(cudaMemcpy(d_kf, kf.data(), kf.size() * 4, cudaMemcpyHostToDevice), "h2d");
+    ck(cudaMemcpy(d_vf, vf.data(), vf.size() * 4, cudaMemcpyHostToDevice), "h2d");
+    ck(cudaMemcpy(d_q, qf.data(), qf.size() * 4, cudaMemcpyHostToDevice), "h2d");
+    ck(cudaMemcpy(d_sel, sel.data(), sel.size() * 4, cudaMemcpyHostToDevice), "h2d");
+
+    auto dequant_host = [&](const std::vector<int8_t>& codes, const std::vector<uint16_t>& scales, int kind) {
+        std::vector<double> out(seq_len * kv_width);
+        for (size_t i = 0; i < out.size(); ++i) {
+            const double d = static_cast<double>(__half2float(__ushort_as_half(scales[i >> 5])));
+            if (kind == 1) {
+                out[i] = static_cast<double>(codes[i]) * d;
+            } else {
+                const uint8_t b = reinterpret_cast<const uint8_t*>(codes.data())[i >> 1];
+                const int nib = (i & 1) ? (b >> 4) : (b & 0x0f);
+                out[i] = static_cast<double>(kind == 2 ? (nib - 8) : kIQ4[nib]) * d;
+            }
+        }
+        return out;
+    };
+
+    const char* names[4] = {"", "q8_0", "q4_0", "iq4_nl"};
+    double mse_q4 = 0.0, mse_iq4 = 0.0;
+    for (int kind = 1; kind <= 3; ++kind) {
+        const size_t cbytes = (kind == 1 ? size_t(kv_width) : size_t(kv_width / 2)) * seq_len;
+        const size_t scount = size_t(kv_width / 32) * seq_len;
+        int8_t *d_kc, *d_vc;
+        uint16_t *d_ks, *d_vs;
+        ck(cudaMalloc(&d_kc, cbytes), "m");
+        ck(cudaMalloc(&d_vc, cbytes), "m");
+        ck(cudaMalloc(&d_ks, scount * 2), "m");
+        ck(cudaMalloc(&d_vs, scount * 2), "m");
+
+        store_kv_q(d_kf, d_kc, d_ks, kv_width, 0, seq_len, kind, nullptr);
+        store_kv_q(d_vf, d_vc, d_vs, kv_width, 0, seq_len, kind, nullptr);
+        ck(cudaDeviceSynchronize(), "sync");
+
+        std::vector<int8_t> h_kc(cbytes), h_vc(cbytes);
+        std::vector<uint16_t> h_ks(scount), h_vs(scount);
+        ck(cudaMemcpy(h_kc.data(), d_kc, cbytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(h_vc.data(), d_vc, cbytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(h_ks.data(), d_ks, scount * 2, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(h_vs.data(), d_vs, scount * 2, cudaMemcpyDeviceToHost), "d2h");
+        auto kd = dequant_host(h_kc, h_ks, kind);
+        auto vd = dequant_host(h_vc, h_vs, kind);
+
+        double mse = 0.0;
+        for (size_t i = 0; i < kf.size(); ++i) {
+            const double diff = kd[i] - kf[i];
+            mse += diff * diff;
+        }
+        mse /= double(kf.size());
+        if (kind == 2) mse_q4 = mse;
+        if (kind == 3) mse_iq4 = mse;
+
+        // Dense attend() reference against exact dequantized K/V
+        std::vector<double> ref_dense(n_head * head_dim, 0.0);
+        for (int h = 0; h < n_head; ++h) {
+            const int g = h / (n_head / kv_heads);
+            std::vector<double> sc(seq_len);
+            double mx = -1e30;
+            for (int r = 0; r < seq_len; ++r) {
+                double dot = 0.0;
+                for (int d = 0; d < head_dim; ++d) dot += qf[h * head_dim + d] * kd[(r * kv_heads + g) * head_dim + d];
+                sc[r] = dot * attn_scale;
+                mx = std::max(mx, sc[r]);
+            }
+            double sum = 0.0;
+            for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+            for (int d = 0; d < head_dim; ++d) {
+                double acc = 0.0;
+                for (int r = 0; r < seq_len; ++r) acc += (sc[r] / sum) * vd[(r * kv_heads + g) * head_dim + d];
+                ref_dense[h * head_dim + d] = acc;
+            }
+        }
+
+        const Kvq8 kq{d_kc, d_ks, kind}, vq{d_vc, d_vs, kind};
+        attend(d_q, nullptr, nullptr, seq_len - 1, 1, d_score, 1, d_out, head_dim, n_head, kv_heads, attn_scale,
+               nullptr, 0, 0, false, nullptr, 0, 0, kq, vq);
+        ck(cudaDeviceSynchronize(), "sync");
+        std::vector<float> got_dense(qf.size());
+        ck(cudaMemcpy(got_dense.data(), d_out, got_dense.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+        check_close((std::string("kv_dense_") + names[kind]).c_str(), got_dense, ref_dense, 1e-4);
+
+        // Sparse qwen4_attend_sparse() reference against exact dequantized K/V
+        const int n_sel = n_top * kpool + (seq_len % kpool);
+        std::vector<double> ref_sparse(n_head * head_dim, 0.0);
+        for (int h = 0; h < n_head; ++h) {
+            const int g = h / (n_head / kv_heads);
+            std::vector<double> sc(n_sel);
+            double mx = -1e30;
+            for (int j = 0; j < n_sel; ++j) {
+                const int r = sel[j];
+                double dot = 0.0;
+                for (int d = 0; d < head_dim; ++d) dot += qf[h * head_dim + d] * kd[(r * kv_heads + g) * head_dim + d];
+                sc[j] = dot * attn_scale;
+                mx = std::max(mx, sc[j]);
+            }
+            double sum = 0.0;
+            for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+            for (int d = 0; d < head_dim; ++d) {
+                double acc = 0.0;
+                for (int j = 0; j < n_sel; ++j) acc += (sc[j] / sum) * vd[(sel[j] * kv_heads + g) * head_dim + d];
+                ref_sparse[h * head_dim + d] = acc;
+            }
+        }
+        qwen4_attend_sparse(d_q, nullptr, nullptr, d_sel, static_cast<int>(sel.size()), n_top, kpool, seq_len - 1, 1,
+                            d_out, head_dim, n_head, kv_heads, attn_scale, nullptr, d_tmp, nullptr, kq, vq);
+        ck(cudaDeviceSynchronize(), "sync");
+        std::vector<float> got_sparse(qf.size());
+        ck(cudaMemcpy(got_sparse.data(), d_out, got_sparse.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+        check_close((std::string("kv_sparse_") + names[kind]).c_str(), got_sparse, ref_sparse, 1e-4);
+
+        cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_ks); cudaFree(d_vs);
+    }
+    if (mse_iq4 < mse_q4) {
+        std::printf("PASS kv_iq4_nl_beats_q4_0               iq4_mse=%.5f < q4_mse=%.5f\n", mse_iq4, mse_q4);
+        ++g_pass;
+    } else {
+        std::printf("FAIL kv_iq4_nl_beats_q4_0               iq4_mse=%.5f >= q4_mse=%.5f\n", mse_iq4, mse_q4);
+        ++g_fail;
+    }
+
+    cudaFree(d_kf); cudaFree(d_vf); cudaFree(d_q); cudaFree(d_score);
+    cudaFree(d_out); cudaFree(d_tmp); cudaFree(d_sel);
+}
+
 }  // namespace
 
 int main() {
     test_hc();
     test_ple();
     test_qsa_and_loop();
+    test_kv_quant();
     std::printf("\nResult: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
