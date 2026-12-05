@@ -2154,7 +2154,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   add_executable(poly_bailing_test src/poly/bailing_test.cu src/poly/kernels_bailing.cu src/poly/kernels_dsv4.cu)
   target_include_directories(poly_bailing_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${_strata_gpu_include_directories})
-  target_link_libraries(poly_bailing_test PRIVATE ${_strata_gpu_runtime_target})
+  target_link_libraries(poly_bailing_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   # the pool of the CPU experts, without a model
   add_executable(poly_workers_test src/poly/workers_test.cpp src/poly/cpu_experts.cpp)
   target_include_directories(poly_workers_test PRIVATE ${_strata_gg}/include)

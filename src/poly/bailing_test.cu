@@ -1,6 +1,7 @@
 // src/poly/bailing_test.cu - Double-precision host parity tests for BailingMoE3 MLA and loop-adapter CUDA kernels.
 #include "strata/poly/kernels.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -50,7 +51,7 @@ void test_mla_prep_and_attend() {
     const int n_head = 16, kv_rank = 512, qk_rope = 64, qk_nope = 128;
     const int head_dim = qk_nope + qk_rope;
     const int k_dim = kv_rank + qk_rope;
-    const int ctx = 270;
+    const int ctx = 620;
     const float eps = 1e-6f;
     const float scale = 1.0f / std::sqrt(float(head_dim));
 
@@ -120,14 +121,21 @@ void test_mla_prep_and_attend() {
     ck(cudaMalloc(&d_lat, h_lat.size() * 2), "malloc");
     ck(cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * 2, cudaMemcpyHostToDevice), "h2d");
 
-    auto run_case = [&](const char* label, int pos, int rows, int splits, bool use_at) {
+    cublasHandle_t blas = nullptr;
+    if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "cublasCreate failed\n");
+        std::exit(1);
+    }
+
+    auto run_case = [&](const char* label, int pos, int rows, int splits, bool use_at, bool use_blas, double tol) {
         std::vector<float> h_q(rows * n_head * k_dim);
         for (float& v : h_q) v = dist(rng);
         float *d_q, *d_out, *d_tmp;
         long long* d_at = nullptr;
+        const size_t work_f = mla_work_floats(splits, 8, n_head, k_dim, kv_rank);
         ck(cudaMalloc(&d_q, h_q.size() * 4), "malloc");
         ck(cudaMalloc(&d_out, rows * n_head * kv_rank * 4), "malloc");
-        ck(cudaMalloc(&d_tmp, size_t(rows) * n_head * splits * (kv_rank + 2) * 4), "malloc");
+        ck(cudaMalloc(&d_tmp, work_f * 4), "malloc");
         ck(cudaMemcpy(d_q, h_q.data(), h_q.size() * 4, cudaMemcpyHostToDevice), "h2d");
         if (use_at) {
             ck(cudaMalloc(&d_at, sizeof(long long)), "malloc");
@@ -136,7 +144,7 @@ void test_mla_prep_and_attend() {
         }
 
         mla_attend(d_q, d_lat, use_at ? 0 : pos, rows, d_tmp, splits, 8, d_out, k_dim, kv_rank, n_head, scale,
-                   nullptr, d_at);
+                   nullptr, d_at, use_blas ? (void*) blas : nullptr);
         ck(cudaDeviceSynchronize(), "sync");
 
         std::vector<float> got(rows * n_head * kv_rank);
@@ -164,16 +172,19 @@ void test_mla_prep_and_attend() {
                 }
             }
         }
-        check_close(label, got, ref, 1e-5);
+        check_close(label, got, ref, tol);
         cudaFree(d_q); cudaFree(d_out); cudaFree(d_tmp);
         if (d_at) cudaFree(d_at);
     };
 
-    run_case("mla_attend decode pos=0",   0,   1, 32, false);
-    run_case("mla_attend decode pos=17",  17,  1, 32, true);
-    run_case("mla_attend window pos=257", 257, 4, 32, true);
-    run_case("mla_attend prefill rows=16", 0, 16, 32, false);
+    run_case("mla_attend decode pos=0",      0,   1, 64, false, false, 1e-5);
+    run_case("mla_attend decode pos=17",     17,  1, 64, true,  false, 1e-5);
+    run_case("mla_attend window pos=257",    257, 4, 64, true,  false, 1e-5);
+    run_case("mla_attend decode pos=600",    600, 1, 64, true,  false, 1e-5);
+    run_case("mla_attend prefill rows=16",   0,  16, 64, false, true,  1e-3);
+    run_case("mla_attend prefill tiled 300", 270, 300, 64, false, true, 1e-3);
 
+    cublasDestroy(blas);
     cudaFree(d_lat);
 }
 

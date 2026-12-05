@@ -18,7 +18,7 @@ namespace strata::poly {
 namespace {
 
 constexpr int kConv = 4;
-constexpr int kMlaSplits = 32;
+constexpr int kMlaSplits = 64;
 constexpr int kMlaSplitMaxRows = 8;
 constexpr float kMinWeightSum = 6.103515625e-5f;
 constexpr float kLoopNormEps = 1e-6f;
@@ -299,7 +299,7 @@ void BailingMoe3::assign_scratch() {
     q_mla_ = fbuf(n * n_head_ * mla_k_cache_);
     kv_all_ = fbuf(n * mla_k_cache_);
     kv_mla_ = fbuf(n * mla_k_cache_);
-    mla_tmp_ = fbuf((size_t) std::min<int>(rows_, kMlaSplitMaxRows) * n_head_ * kMlaSplits * (kv_rank_ + 2));
+    mla_tmp_ = fbuf(mla_work_floats(kMlaSplits, kMlaSplitMaxRows, n_head_, mla_k_cache_, kv_rank_));
     kqv_ = fbuf(n * n_head_ * kv_rank_);
     vout_ = fbuf(n * n_head_ * mla_v_);
     attn_gate_ = fbuf(n * n_head_);
@@ -455,7 +455,7 @@ void BailingMoe3::mla(Block& B, int slot, int64_t pos, int n) {
 
     const float kq_scale = 1.f / std::sqrt((float) mla_k_);
     mla_attend(q_mla_, lat, pos, n, mla_tmp_, kMlaSplits, kMlaSplitMaxRows, kqv_, mla_k_cache_, kv_rank_, n_head_,
-               kq_scale, st_, at);
+               kq_scale, st_, at, blas_);
 
     lin(B.v_b, kqv_, vout_, n, nullptr, mla_v_);
     if (B.attn_gate.p) {

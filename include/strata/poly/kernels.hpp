@@ -321,14 +321,16 @@ void bailing_concat_q(const float* q_abs, const float* q_all, float* q_mla, int 
 /// and copies the trailing `rope_dim` values verbatim into `kv_mla` [rows, kv_rank + rope_dim].
 void bailing_norm_kv_prefix(const float* kv_all, const float* norm_w, float* kv_mla, int kv_rank, int rope_dim,
                             int rows, float eps, void* stream);
+/// Returns the minimum float scratch count needed by `mla_attend` for both decode splits and cuBLAS prefill tiles.
+size_t mla_work_floats(int splits, int split_max_rows, int n_head, int k_dim, int v_dim);
 /// Dense causal MLA over fp16 cache `lat` [max_context, k_dim] where `v_dim <= k_dim` (first `v_dim` values of each
 /// cache row are the value latent).  q: [rows, n_head, k_dim], out: [rows, n_head, v_dim].
-/// When `rows <= split_max_rows` and `splits > 1`, splits keys across `splits` blocks using `tmp`
-/// (`splits * rows * n_head * (v_dim + 2)` floats); otherwise runs single-pass online softmax per (head, token).
-/// With `at`, token `t` attends rows `0 .. (*at + t)` so the launch can be captured in a CUDA graph.
+/// When `rows <= split_max_rows` (or `at != nullptr`), runs the shared-KV multi-head split-KV kernel (CUDA-graph
+/// compatible via `at`).  When `rows > split_max_rows && at == nullptr && blas != nullptr`, runs tiled cuBLAS
+/// Tensor-Core FlashAttention using `tmp` (sized by `mla_work_floats`).
 void mla_attend(const float* q, const uint16_t* lat, int64_t pos, int rows, float* tmp, int splits, int split_max_rows,
                 float* out, int k_dim, int v_dim, int n_head, float scale, void* stream,
-                const long long* at = nullptr);
+                const long long* at = nullptr, void* blas = nullptr);
 /// Stores layer output `r` [rows, n_embd] into `raw_stack[tok, core_idx]` and its weightless RMSNorm (`eps`)
 /// into `key_stack[tok, core_idx]`, where both stacks have layout [rows, n_core, n_embd].
 void loop_store_state(const float* r, float* raw_stack, float* key_stack, int n_core, int core_idx, int n_embd,
