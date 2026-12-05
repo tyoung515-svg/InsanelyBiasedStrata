@@ -3,6 +3,15 @@
 A fork of [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) (which is a fork of [PolyStrata](https://github.com/VecSzn/PolyStrata), which is a fork of [Strata](https://github.com/Niko1221/Strata) — we're four forks deep now), adding:
 
 - **Native Windows (MSVC 2022 + CUDA) port** — Win32 process/pipe frontend (`unbiased-strata.exe`), CUDA engine (`strata-poly.exe`), and one-command PowerShell build (`.\build.ps1`).
+- **Qwen4-35B-A3B (`qwen4exp`) + En-Sane 35B Looped-Depth (`qwen4exp_loop`) support in `strata-poly`**:
+  - Four-stream low-rank hyper-connections (`hc=4, low_rank=256`), custom head mixer (`output_hc_*`), 3:1 Gated DeltaNet (sigmoid output gate) + QSA sparse-indexer full GQA attention (`top_k=2048, kpool=4` dense-to-sparse transition), and 256-expert top-8 MoE with a sigmoid-gated shared expert.
+  - **0-VRAM CPU-resident Engram PLE:** mmaps the 11.5 GB Q4_0 `per_layer_token_embd.weight` table directly from disk/RAM with per-sequence n-gram hashing and dilated causal conv1d.
+  - **Looped-depth (`qwen4exp_loop`):** runs core layers `[12, 28)` twice (`T=2`, 56 virtual layers) with isolated per-pass GDN/QSA caches, normalized-summary cross-pass depth attention (`loop_mix`), and rank-64 forget/gain gates.
+  - **4-stream MTP speculative drafting (`--draft-model`):** runs `blk.40` (e.g., `mtp-Qwen4-35B-A3B-Q8_0.gguf`) 100% on GPU inside a **single CUDA graph launch**.
+  - **Native Qwen4 Vision (`--mmproj`):** supports `qwen3vl_merger` (`mmproj-F16.gguf`) with 3D IMRoPE axes and `<|image_pad|>` PLE handling, encoded on CPU (0 VRAM) with a 64-image row cache.
+- **Per-layer GPU MoE (`moe_card`) + Contiguous Segment CUDA Graphs (`engine.cpp`)**:
+  - Removes the all-or-nothing `all_cached()` gate so every layer whose routed experts fit in VRAM runs GPU-only routing + `native_mmvq_ids` with zero host syncs, even when a few prelude layers spill to CPU (`follow()` protects full-VRAM layers from eviction).
+  - Fuses any contiguous run of full-VRAM layers (e.g., 54 consecutive virtual layers on En-Sane 35B, including both looped core passes) into **one single `cudaGraphLaunch()`**.
 - **InclusionAI Ling-3.0-tiny (`bailingmoe3`) + Looped-Depth (`bailingmoe3_loop`) support in `strata-poly`**:
   - Hybrid 3:1 KDA (Kimi Delta Attention, safe-gate decay) + dense MLA (interleaved RoPE, per-head sigmoid output gate).
   - Leading dense FFN + DeepSeek-V3/BailingMoE3 grouped top-k MoE routing (`expert_group_count` / `expert_group_used_count`) + shared expert, with shared VRAM expert slots across loop passes.
@@ -22,10 +31,25 @@ git submodule update --init
 
 .\build.ps1 build       # builds build\bin\unbiased-strata.exe and build\bin\strata-poly.exe
 .\build.ps1 test        # frontend + Win32 engine tests (no GPU needed)
-.\build.ps1 gpu-test    # CUDA kernel tests + end-to-end bailingmoe3 / bailingmoe3_loop parity
+.\build.ps1 gpu-test    # CUDA kernel tests (poly_qwen4_test, poly_bailing_test) + end-to-end parity
 ```
 
-Serve a `bailingmoe3` or `bailingmoe3_loop` GGUF:
+Serve **En-Sane 35B (`qwen4exp_loop`)** or stock **Qwen4-35B-A3B (`qwen4exp`)** with 4-stream MTP + vision (`--mmproj`):
+
+```powershell
+.\build\bin\unbiased-strata.exe --engine strata-poly `
+  -m path\to\En-Sane-heal-Small.gguf `
+  --mmproj path\to\mmproj-F16.gguf `
+  --alias ensane-35b-heal-small --host 127.0.0.1 --port 8094 --jinja `
+  -- --model path\to\En-Sane-heal-Small.gguf `
+     --draft-model path\to\mtp-Qwen4-35B-A3B-Q8_0.gguf --draft-vocab 65536 `
+     --max-context 65536 --prompt-batch 256 --stage-mib 384 `
+     --vram-reserve-mib 256 --conversation-cache-mib 2048
+```
+
+*(For stock split-shard `Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf`, pass shard 1 to both `-m` and `--model` with the same `--mmproj` and `--draft-model` flags.)*
+
+Serve a **`bailingmoe3` / `bailingmoe3_loop`** GGUF:
 
 ```powershell
 .\build\bin\unbiased-strata.exe --engine strata-poly `
@@ -36,7 +60,16 @@ Serve a `bailingmoe3` or `bailingmoe3_loop` GGUF:
      --max-context 131072 --conversation-cache-mib 2048
 ```
 
-### Measured Throughput (`WebBrain-LingLoop-8B-A1.3B-LoopUD-Q6_v2.gguf`, RTX 4070 Ti SUPER 16 GB, `T=2` / 40 effective layers)
+### Measured Throughput (RTX 4070 Ti SUPER 16 GB, 100% lossless / no `--tail-skip`)
+
+#### Qwen4-35B-A3B & En-Sane 35B (`qwen4exp` / `qwen4exp_loop`, with MTP + `--mmproj`)
+
+| Model | Size | VRAM Experts | Prefill (`tok/s`) | Decode (`tok/s`) | Notes |
+|---|---:|---:|---:|---:|---|
+| **En-Sane-heal-Small** (`qwen4exp_loop`, `T=2` / 56 virtual layers) | 24.8 GB (11.5 GB CPU PLE) | `9,935 / 10,496` (`94.7%`) | 1,043–1,183 (5.3K ctx) | **83–90 tok/s** (up to **104 tok/s** on 10.4K tool turns; **53–60 tok/s** at 13–14K ctx) | 54/56 virtual layers + 100% of MTP in VRAM (`3.0–3.26×` over initial 27.6 tok/s baseline) |
+| **Qwen4-35B-A3B-UD-IQ4_NL** (stock `qwen4exp`, 40 layers) | 30.8 GB (2 shards) | `6,639 / 10,496` (`63.3%`) | 238–300+ | **58–77 tok/s** (up to 24.6K ctx w/ cached images) | Verified multi-turn Python + `view_image` agentic runs |
+
+#### `WebBrain-LingLoop-8B-A1.3B-LoopUD-Q6_v2.gguf` (`bailingmoe3_loop`, `T=2` / 40 effective layers)
 
 | Context | Prefill (`tok/s`) | Pure Decode `--window 1` | Speculative Lookup `--window 8` |
 |---:|---:|---:|---:|
