@@ -286,6 +286,108 @@ __global__ void loop_gate_apply_kernel(const float* __restrict__ cur, const floa
     out[i] = (c - f * c) + g * msg[i];
 }
 
+constexpr int ROUTE_MAX_EXP = 512;
+constexpr int ROUTE_MAX_GRP = 64;
+constexpr float ROUTE_MIN_SUM = 6.103515625e-5f;
+
+__global__ void bailing_route_grouped_kernel(const float* __restrict__ logits, int n_expert, int n_used,
+                                             int n_groups, int n_group_used, int gate,
+                                             const float* __restrict__ bias, bool norm, float w_scale,
+                                             int32_t* __restrict__ ids, float* __restrict__ w) {
+    __shared__ float s_probs[ROUTE_MAX_EXP];
+    __shared__ float s_pick[ROUTE_MAX_EXP];
+    __shared__ float s_gscore[ROUTE_MAX_GRP];
+    __shared__ unsigned long long s_keep_mask;
+
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x;
+    const float* row_logits = logits + size_t(row) * n_expert;
+
+    if (gate == 1) {
+        for (int e = lane; e < n_expert; e += WARP) {
+            const float p = 1.0f / (1.0f + expf(-row_logits[e]));
+            s_probs[e] = p;
+            s_pick[e] = bias ? (p + bias[e]) : p;
+        }
+    } else {
+        float mx = -INFINITY;
+        for (int e = lane; e < n_expert; e += WARP) mx = fmaxf(mx, row_logits[e]);
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o, WARP));
+        float sum = 0.0f;
+        for (int e = lane; e < n_expert; e += WARP) {
+            const float ex = expf(row_logits[e] - mx);
+            s_probs[e] = ex;
+            sum += ex;
+        }
+        sum = warp_sum(sum);
+        const float inv = 1.0f / sum;
+        for (int e = lane; e < n_expert; e += WARP) {
+            const float p = s_probs[e] * inv;
+            s_probs[e] = p;
+            s_pick[e] = bias ? (p + bias[e]) : p;
+        }
+    }
+    __syncwarp();
+
+    const int per_grp = n_expert / n_groups;
+    for (int g = lane; g < n_groups; g += WARP) {
+        const int base = g * per_grp;
+        float m1 = -INFINITY, m2 = -INFINITY;
+        for (int i = 0; i < per_grp; ++i) {
+            const float v = s_pick[base + i];
+            if (v > m1) {
+                m2 = m1;
+                m1 = v;
+            } else if (v > m2) {
+                m2 = v;
+            }
+        }
+        s_gscore[g] = per_grp > 1 ? (m1 + m2) : m1;
+    }
+    __syncwarp();
+
+    if (lane == 0) {
+        unsigned long long mask = 0ull;
+        for (int k = 0; k < n_group_used; ++k) {
+            int best = 0;
+            for (int g = 1; g < n_groups; ++g) {
+                if (s_gscore[g] > s_gscore[best]) best = g;
+            }
+            s_gscore[best] = -INFINITY;
+            mask |= (1ull << best);
+        }
+        s_keep_mask = mask;
+    }
+    __syncwarp();
+
+    const unsigned long long keep_mask = s_keep_mask;
+    for (int e = lane; e < n_expert; e += WARP) {
+        if (!((keep_mask >> (e / per_grp)) & 1ull)) s_pick[e] = -INFINITY;
+    }
+    __syncwarp();
+
+    if (lane == 0) {
+        int32_t* out_ids = ids + size_t(row) * n_used;
+        float* out_w = w + size_t(row) * n_used;
+        float wsum = 0.0f;
+        for (int k = 0; k < n_used; ++k) {
+            int best = 0;
+            for (int e = 1; e < n_expert; ++e) {
+                if (s_pick[e] > s_pick[best]) best = e;
+            }
+            s_pick[best] = -INFINITY;
+            out_ids[k] = best;
+            const float wk = s_probs[best];
+            out_w[k] = wk;
+            wsum += wk;
+        }
+        const float denom = norm ? fmaxf(wsum, ROUTE_MIN_SUM) : 1.0f;
+        const float scale = (w_scale != 0.0f) ? (w_scale / denom) : (1.0f / denom);
+        for (int k = 0; k < n_used; ++k) out_w[k] *= scale;
+    }
+}
+
 }  // namespace
 
 void bailing_split_nope(const float* q_all, float* q_nope, int head_dim, int nope_dim, int n_heads_total,
@@ -356,6 +458,18 @@ void loop_gate_apply(const float* cur, const float* msg, const float* forget, co
     if (!n) return;
     loop_gate_apply_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(cur, msg, forget, gain, out, n);
     ck("loop_gate_apply");
+}
+
+void bailing_route_grouped(const float* logits, int n_expert, int n_used, int n_groups, int n_group_used, int rows,
+                           int gate, const float* bias, bool norm, float w_scale, int32_t* ids, float* w,
+                           void* stream) {
+    if (rows <= 0) return;
+    if (n_expert <= 0 || n_expert > ROUTE_MAX_EXP || n_groups <= 0 || n_groups > ROUTE_MAX_GRP ||
+        n_expert % n_groups != 0 || n_group_used <= 0 || n_group_used > n_groups || n_used <= 0 || n_used > n_expert)
+        throw std::invalid_argument("bailing_route_grouped: unsupported expert/group dimensions");
+    bailing_route_grouped_kernel<<<rows, WARP, 0, cs(stream)>>>(
+        logits, n_expert, n_used, n_groups, n_group_used, gate, bias, norm, w_scale, ids, w);
+    ck("bailing_route_grouped");
 }
 
 }  // namespace strata::poly

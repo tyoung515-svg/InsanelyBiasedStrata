@@ -96,6 +96,7 @@ private:
     int q_rank_ = 0, kv_rank_ = 0, mla_k_ = 0, mla_v_ = 0, qk_rope_ = 0, qk_nope_ = 0, mla_k_cache_ = 0;
     int n_dense_lead_ = 0;
     int gating_func_ = 2;  ///< 1 = softmax, 2 = sigmoid
+    int n_expert_groups_ = 1, n_group_used_ = 1;
     float kda_lb_ = -1.f, w_scale_ = 1.f;
     bool w_norm_ = false;
     Rope rope_;

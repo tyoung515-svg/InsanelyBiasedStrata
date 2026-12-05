@@ -323,6 +323,11 @@ def export_model_gguf(path: str, cfg: dict, W: dict, q8_bytes: dict):
         (f"{arch}.expert_weights_norm", TYPE_BOOL, cfg["w_norm"]),
         (f"{arch}.expert_gating_func", TYPE_UINT32, 2),
     ]
+    if cfg.get("n_expert_groups", 1) > 1:
+        kvs += [
+            (f"{arch}.expert_group_count", TYPE_UINT32, cfg["n_expert_groups"]),
+            (f"{arch}.expert_group_used_count", TYPE_UINT32, cfg["n_group_used"]),
+        ]
     if cfg["looped"]:
         kvs += [
             (f"{arch}.loop.start", TYPE_UINT32, cfg["core_start"]),
@@ -542,7 +547,21 @@ class RefEngine:
             rlogits = matvec(W[p + "ffn_gate_inp.weight"], fxn, c["n_embd"], c["n_expert"])
             probs = [sigmoid(v) for v in rlogits]
             bias = W[p + "exp_probs_b.bias"]
-            pick = [(probs[e] + bias[e], -e, e) for e in range(c["n_expert"])]
+            sel = [probs[e] + bias[e] for e in range(c["n_expert"])]
+            n_grp = c.get("n_expert_groups", 1)
+            n_gused = c.get("n_group_used", n_grp)
+            if n_grp > 1 and n_gused < n_grp:
+                per = c["n_expert"] // n_grp
+                gscores = []
+                for g in range(n_grp):
+                    vals = sorted(sel[g * per:(g + 1) * per], reverse=True)
+                    gscores.append((vals[0] + vals[1] if per > 1 else vals[0], -g, g))
+                gscores.sort(reverse=True)
+                keep = {gscores[k][2] for k in range(n_gused)}
+                for e in range(c["n_expert"]):
+                    if (e // per) not in keep:
+                        sel[e] = float("-inf")
+            pick = [(sel[e], -e, e) for e in range(c["n_expert"])]
             pick.sort(reverse=True)
             chosen = [pick[k][2] for k in range(c["n_used"])]
             ws = [probs[e] for e in chosen]
@@ -753,6 +772,16 @@ def main():
         ref_l3_t, ref_l3_p = run_ref(cfg_l3, W_l, prompt, max_new, loop_count_override=3)
         got_l3_t, got_l3_p, _ = run_strata(exe, p_loop3, prompt, max_new)
         compare("bailingmoe3_loop T=3 (ping-pong)", got_l3_t, got_l3_p, ref_l3_t, ref_l3_p, tol=2e-2)
+
+        # 8. Grouped MoE routing (expert_group_count=4, expert_group_used_count=2) — GPU & CPU experts
+        cfg_g = dict(cfg_l, n_expert_groups=4, n_group_used=2)
+        p_grp = os.path.join(tmp, "loop_grouped.gguf")
+        export_model_gguf(p_grp, cfg_g, W_l, q8_l)
+        ref_g_t, ref_g_p = run_ref(cfg_g, W_l, prompt, max_new, loop_count_override=2)
+        got_g_t, got_g_p, _ = run_strata(exe, p_grp, prompt, max_new)
+        compare("bailingmoe3_loop grouped (GPU vs ref)", got_g_t, got_g_p, ref_g_t, ref_g_p, tol=2e-3)
+        got_gc_t, got_gc_p, _ = run_strata(exe, p_grp, prompt, max_new, ["--no-gpu-experts"])
+        compare("bailingmoe3_loop grouped (CPU vs GPU)", got_gc_t, got_gc_p, got_g_t, got_g_p, tol=1e-6)
 
     print("test_bailingmoe3_parity: ALL END-TO-END PARITY CHECKS PASSED!")
 

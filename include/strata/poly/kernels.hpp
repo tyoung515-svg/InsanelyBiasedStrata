@@ -343,5 +343,12 @@ void loop_cat_rms_norm(const float* cur, const float* msg, float* cat_out, int n
 /// Applies cross-pass gate: out[i] = cur[i] - tanh(forget[i]) * cur[i] + tanh(gain[i]) * msg[i].
 void loop_gate_apply(const float* cur, const float* msg, const float* forget, const float* gain, float* out,
                      size_t n, void* stream);
+/// DeepSeek-V3 / BailingMoE3 grouped top-k MoE router on the card:
+/// computes sigmoid (gate==1) or softmax (gate==0) probs, adds optional bias for selection, scores each of
+/// `n_groups` equal groups by the sum of its top-2 selection scores, keeps the top `n_group_used` groups,
+/// then picks the top `n_used` experts, normalizes weights (clamped at 2^-14) if `norm`, and multiplies by `w_scale`.
+void bailing_route_grouped(const float* logits, int n_expert, int n_used, int n_groups, int n_group_used, int rows,
+                           int gate, const float* bias, bool norm, float w_scale, int32_t* ids, float* w,
+                           void* stream);
 
 }  // namespace strata::poly

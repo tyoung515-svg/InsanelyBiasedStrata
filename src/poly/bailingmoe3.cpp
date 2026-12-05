@@ -69,6 +69,10 @@ void BailingMoe3::load_geometry() {
     w_norm_ = wn ? (wn->u != 0) : false;
     const MetaValue* gf = find("expert_gating_func");
     gating_func_ = gf ? (int) gf->u : 2;
+    const MetaValue* eg = find("expert_group_count");
+    n_expert_groups_ = eg ? std::max(1, (int) eg->u) : 1;
+    const MetaValue* egu = find("expert_group_used_count");
+    n_group_used_ = egu ? std::max(1, (int) egu->u) : n_expert_groups_;
     const MetaValue* sh_cnt = find("expert_shared_count");
     const int n_sh = sh_cnt ? (int) sh_cnt->u : 1;
     if (!find("expert_shared_feed_forward_length")) {
@@ -90,6 +94,9 @@ void BailingMoe3::load_geometry() {
     need(qk_rope_ > 0 && qk_rope_ % 2 == 0 && qk_nope_ > 0, "bad MLA rope/nope dimensions");
     need(mla_k_cache_ <= 1024, "MLA kv_lora_rank + rope_dim exceeds 1024");
     need(gating_func_ == 1 || gating_func_ == 2, "expert_gating_func must be softmax (1) or sigmoid (2)");
+    need(n_expert_groups_ >= 1 && n_expert_groups_ <= 64 && (n_expert_ == 0 || n_expert_ % n_expert_groups_ == 0) &&
+             n_group_used_ >= 1 && n_group_used_ <= n_expert_groups_,
+         "invalid expert_group_count / expert_group_used_count");
 
     clamp_exp_ = clamp_limits(find("swiglu_clamp_exp"), n_layer_);
     clamp_shexp_ = find("swiglu_clamp_shexp") ? clamp_limits(find("swiglu_clamp_shexp"), n_layer_) : clamp_exp_;
@@ -537,6 +544,34 @@ void BailingMoe3::route(int il, const float* logits, int32_t, int* ids, float* w
             pick[e] = probs[e] + bias[(size_t) e];
         }
     }
+    if (n_expert_groups_ > 1 && n_group_used_ < n_expert_groups_) {
+        const int per_grp = n_expert_ / n_expert_groups_;
+        float gscore[64];
+        for (int g = 0; g < n_expert_groups_; ++g) {
+            const int base = g * per_grp;
+            float m1 = -INFINITY, m2 = -INFINITY;
+            for (int i = 0; i < per_grp; ++i) {
+                const float v = pick[base + i];
+                if (v > m1) {
+                    m2 = m1;
+                    m1 = v;
+                } else if (v > m2) {
+                    m2 = v;
+                }
+            }
+            gscore[g] = per_grp > 1 ? (m1 + m2) : m1;
+        }
+        uint64_t keep_mask = 0;
+        for (int k = 0; k < n_group_used_; ++k) {
+            int best = 0;
+            for (int g = 1; g < n_expert_groups_; ++g)
+                if (gscore[g] > gscore[best]) best = g;
+            gscore[best] = -INFINITY;
+            keep_mask |= (uint64_t(1) << best);
+        }
+        for (int e = 0; e < n_expert_; ++e)
+            if (!((keep_mask >> (e / per_grp)) & 1ull)) pick[e] = -INFINITY;
+    }
     float sum = 0.f;
     for (int k = 0; k < n_used_; ++k) {
         int best = 0;
@@ -557,7 +592,12 @@ void BailingMoe3::route(int il, const float* logits, int32_t, int* ids, float* w
 bool BailingMoe3::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
     const int gate = (gating_func_ == 2) ? 1 : 0;
-    route_rows(rl_, n_expert_, n_used_, n, gate, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w, st_);
+    if (n_expert_groups_ > 1 && n_group_used_ < n_expert_groups_) {
+        bailing_route_grouped(rl_, n_expert_, n_used_, n_expert_groups_, n_group_used_, n, gate, fp(B.probs_b_dev),
+                              w_norm_, w_scale_, ids, w, st_);
+    } else {
+        route_rows(rl_, n_expert_, n_used_, n, gate, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w, st_);
+    }
     return true;
 }
 

@@ -300,11 +300,100 @@ void test_loop_kernels() {
     cudaFree(d_cur); cudaFree(d_cat); cudaFree(d_f); cudaFree(d_g); cudaFree(d_out);
 }
 
+void test_route_grouped() {
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    constexpr int rows = 5, n_exp = 128, n_used = 8, n_grp = 8, n_gused = 4;
+    constexpr float w_scale = 2.5f;
+    std::vector<float> h_logits(rows * n_exp), h_bias(n_exp);
+    for (float& x : h_logits) x = dist(rng);
+    for (float& x : h_bias) x = 0.25f * dist(rng);
+
+    float *d_logits, *d_bias, *d_w;
+    int32_t* d_ids;
+    ck(cudaMalloc(&d_logits, h_logits.size() * 4), "malloc");
+    ck(cudaMalloc(&d_bias, h_bias.size() * 4), "malloc");
+    ck(cudaMalloc(&d_ids, rows * n_used * 4), "malloc");
+    ck(cudaMalloc(&d_w, rows * n_used * 4), "malloc");
+    ck(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * 4, cudaMemcpyHostToDevice), "h2d");
+    ck(cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * 4, cudaMemcpyHostToDevice), "h2d");
+
+    for (int gate : {1, 0}) {
+        bailing_route_grouped(d_logits, n_exp, n_used, n_grp, n_gused, rows, gate, d_bias, true, w_scale, d_ids, d_w,
+                              nullptr);
+        ck(cudaDeviceSynchronize(), "sync");
+        std::vector<int32_t> got_ids(rows * n_used);
+        std::vector<float> got_w(rows * n_used);
+        ck(cudaMemcpy(got_ids.data(), d_ids, got_ids.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(got_w.data(), d_w, got_w.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+
+        std::vector<double> ref_w(rows * n_used);
+        int id_mismatches = 0;
+        for (int r = 0; r < rows; ++r) {
+            const float* row = h_logits.data() + r * n_exp;
+            std::vector<float> probs(n_exp), pick(n_exp);
+            if (gate == 1) {
+                for (int e = 0; e < n_exp; ++e) {
+                    probs[e] = 1.0f / (1.0f + std::exp(-row[e]));
+                    pick[e] = probs[e] + h_bias[e];
+                }
+            } else {
+                float mx = row[0];
+                for (int e = 1; e < n_exp; ++e) mx = std::max(mx, row[e]);
+                float s = 0.0f;
+                for (int e = 0; e < n_exp; ++e) s += probs[e] = std::exp(row[e] - mx);
+                for (int e = 0; e < n_exp; ++e) {
+                    probs[e] /= s;
+                    pick[e] = probs[e] + h_bias[e];
+                }
+            }
+            const int per = n_exp / n_grp;
+            std::vector<float> gs(n_grp);
+            for (int g = 0; g < n_grp; ++g) {
+                float m1 = -INFINITY, m2 = -INFINITY;
+                for (int i = 0; i < per; ++i) {
+                    float v = pick[g * per + i];
+                    if (v > m1) { m2 = m1; m1 = v; } else if (v > m2) m2 = v;
+                }
+                gs[g] = m1 + m2;
+            }
+            uint64_t mask = 0;
+            for (int k = 0; k < n_gused; ++k) {
+                int best = 0;
+                for (int g = 1; g < n_grp; ++g) if (gs[g] > gs[best]) best = g;
+                gs[best] = -INFINITY;
+                mask |= (uint64_t(1) << best);
+            }
+            for (int e = 0; e < n_exp; ++e) if (!((mask >> (e / per)) & 1ull)) pick[e] = -INFINITY;
+            double sum = 0.0;
+            for (int k = 0; k < n_used; ++k) {
+                int best = 0;
+                for (int e = 1; e < n_exp; ++e) if (pick[e] > pick[best]) best = e;
+                pick[best] = -INFINITY;
+                if (got_ids[r * n_used + k] != best) ++id_mismatches;
+                ref_w[r * n_used + k] = probs[best];
+                sum += probs[best];
+            }
+            const double denom = std::max(sum, 6.103515625e-5);
+            for (int k = 0; k < n_used; ++k) ref_w[r * n_used + k] = ref_w[r * n_used + k] / denom * w_scale;
+        }
+        if (id_mismatches) {
+            std::fprintf(stderr, "FAIL %-26s id_mismatches=%d\n",
+                         gate == 1 ? "route_grouped (sigmoid)" : "route_grouped (softmax)", id_mismatches);
+            ++failures;
+        }
+        check_close(gate == 1 ? "route_grouped (sigmoid)" : "route_grouped (softmax)", got_w, ref_w, 1e-5);
+    }
+
+    cudaFree(d_logits); cudaFree(d_bias); cudaFree(d_ids); cudaFree(d_w);
+}
+
 }  // namespace
 
 int main() {
     test_mla_prep_and_attend();
     test_loop_kernels();
+    test_route_grouped();
     if (failures) {
         std::fprintf(stderr, "poly_bailing_test: %d failure(s)\n", failures);
         return 1;
