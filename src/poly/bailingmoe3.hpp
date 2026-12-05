@@ -16,14 +16,18 @@ namespace strata::poly {
 class BailingMoe3 final : public Engine {
 public:
     explicit BailingMoe3(bool looped) : looped_(looped) {}
+    ~BailingMoe3() override;
 
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
+    int draft_window() const override { return dflash_ ? d_block_size_ : 4; }
+    bool draft_parallel() const override { return dflash_; }
 
 protected:
     void load_geometry() override;
     void load_layer(int il) override;
+    void load_drafter() override;
     void begin_pass() override;
     size_t recurrent_floats() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
@@ -35,6 +39,9 @@ protected:
     void layer_tail(Layer& L, int il, int n) override;
     void shift_rows(ptrdiff_t by) override;
     void output_rows(int first, int rows, float* h) override;
+    void draft_rows(const int32_t* tokens, int first, int n) override;
+    void draft_step(int32_t token, int i) override;
+    bool draft_cached(int32_t token, int i, int32_t* out_tok, float* out_prob) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
@@ -89,6 +96,16 @@ private:
     void dense_ffn(Block& B, int il, int n);
     void apply_loop_ctrl(const Dev& down, const Dev& forget, const Dev& gain,
                          const float* cur, const float* msg, float* out, int n);
+    void load_dflash_shape();
+    void maybe_tap_dflash(int il, int n);
+
+    struct DFlashBlock {
+        Dev attn_norm, wq, wk, wv, q_norm, k_norm, wo;
+        Dev ffn_norm, ffn_gate, ffn_up, ffn_down;
+        uint16_t *k = nullptr, *v = nullptr;
+        int8_t *k_codes = nullptr, *v_codes = nullptr;
+        uint16_t *k_scales = nullptr, *v_scales = nullptr;
+    };
 
     bool looped_ = false;
     std::vector<Block> blocks_;
@@ -127,6 +144,22 @@ private:
     float *key_stack_[2] = {nullptr, nullptr};
     float *m_attn_ = nullptr, *m_ffn_ = nullptr;
     float *loop_cat_ = nullptr, *loop_r_ = nullptr, *loop_f_ = nullptr, *loop_g_ = nullptr;
+
+    // Optional DFlash parallel block-diffusion drafter (--draft-model dflash-*.gguf)
+    bool dflash_ = false;
+    int d_n_layer_ = 0, d_ff_ = 0, d_n_head_ = 0, d_n_kv_ = 0, d_head_dim_ = 0;
+    int d_block_size_ = 16, d_block_valid_ = 0, d_mask_tok_ = 0;
+    int d_n_taps_ = 0, d_tap_pass_ = 0, d_score_chunk_ = 4, d_cached_n_ = 0;
+    float d_eps_ = 1e-6f, d_rope_scale_ = 1.f;
+    std::vector<int> d_tap_layers_;  ///< target layer indices to capture (e.g., [4, 8, 12, 16, 22])
+    std::vector<int> d_tap_idx_;     ///< per-layer tap slot (-1 if not tapped)
+    std::vector<DFlashBlock> dblocks_;
+    Dev d_fc_, d_hnorm_, d_norm_;
+    Likeliest* d_h_guesses_ = nullptr;  ///< pinned host array of up to 32 batched Likeliest results
+    float *d_aux_ = nullptr, *d_aux_win_ = nullptr, *d_ctx_ = nullptr;
+    float *d_h_ = nullptr, *d_out_ = nullptr, *d_xn_ = nullptr, *d_cur_ = nullptr;
+    float *d_q_ = nullptr, *d_k_ = nullptr, *d_v_ = nullptr, *d_ao_ = nullptr;
+    float *d_g_ = nullptr, *d_u_ = nullptr, *d_f_ = nullptr, *d_score_ = nullptr;
 };
 
 }  // namespace strata::poly

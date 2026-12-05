@@ -256,6 +256,10 @@ public:
     /// context.  logits() is left alone.  An architecture may guess with a small model of its own instead of a
     /// block (draft_step()); the calls are the same.
     bool drafts() const { return next_ ? next_->drafts() : draft_; }
+    /// The longest verification window (anchor + guesses) this drafter can propose in one round.
+    virtual int draft_window() const { return next_ ? next_->draft_window() : 4; }
+    /// True when draft(tok, 0) computes all window guesses in parallel so i > 0 has zero extra ask latency.
+    virtual bool draft_parallel() const { return next_ ? next_->draft_parallel() : false; }
     /// Test only: the calls read()'s layer-major path gave the draft block's rows (draft_rows()) on the card that has
     /// the block, since load.  Two or more in one read are back-to-back refills of its pinned input rows.
     int64_t read_draft_calls_for_test() const { return next_ ? next_->read_draft_calls_for_test() : read_draft_calls_; }
@@ -337,6 +341,11 @@ protected:
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
     virtual void draft_step(int32_t token, int i);
+    /// Optional fast path for parallel block drafters (e.g. DFlash) that compute and cache all guesses on i == 0.
+    virtual bool draft_cached(int32_t token, int i, int32_t* out_tok, float* out_prob) {
+        (void) token; (void) i; (void) out_tok; (void) out_prob;
+        return false;
+    }
     virtual void draft_rows(const int32_t* tokens, int first, int n);
     /// The floats of every recurrent layer's state together.  They are state_'s first.
     virtual size_t recurrent_floats() const = 0;

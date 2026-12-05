@@ -360,6 +360,8 @@ void loop_gate_apply(const float* cur, const float* msg, const float* forget, co
 void bailing_route_grouped(const float* logits, int n_expert, int n_used, int n_groups, int n_group_used, int rows,
                            int gate, const float* bias, bool norm, float w_scale, int32_t* ids, float* w,
                            void* stream);
+/// Scatters `src` [rows, n_embd] into slice `tap_idx` of `dst` [rows, n_taps, n_embd] (for DFlash target feature capture).
+void dflash_scatter_aux(const float* src, float* dst, int n_embd, int n_taps, int tap_idx, int rows, void* stream);
 
 // ---- Qwen4Exp (qwen4exp / qwen4exp_loop): low-rank 4-stream HC, Engram PLE, QSA sparse indexer ----
 

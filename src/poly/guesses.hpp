@@ -73,19 +73,22 @@ public:
     }
 
     /// Whether the block is asked for a guess more, the window having n of them.
-    bool wants(int n) {
+    bool wants(int n, bool parallel = false) {
         const int to = n + 2;   // the window's tokens with this guess
         more_ = knows(to) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, 0.2, 0.8) : kUnmeasured;
         // asking takes time too: not when a guess the block were sure of would not pay for it
-        const double ask = measured_ && fresh(asked_at_) ? ask_ms_ : 0.0;
+        // (for parallel block drafters like DFlash, n > 0 reads an already-computed guess at zero ask cost).
+        const double ask = (parallel && n > 0) ? 0.0 : (measured_ && fresh(asked_at_) ? ask_ms_ : 0.0);
         return sure_ * round_ms(to - 1) > tokens_ * (more_ * one_ + ask);
     }
 
     /// The block's guess after n others, right with probability p; asking took `ms`.  Returns whether it joins
     /// the window.
-    bool takes(int n, double p, double ms) {
-        ask_ms_ = fresh(asked_at_) ? ask_ms_ + 0.1 * (std::min(ms, 2.0 * ask_ms_) - ask_ms_) : ms;
-        asked_at_ = round_;
+    bool takes(int n, double p, double ms, bool parallel = false) {
+        if (!parallel || n == 0) {
+            ask_ms_ = fresh(asked_at_) ? ask_ms_ + 0.1 * (std::min(ms, 2.0 * ask_ms_) - ask_ms_) : ms;
+            asked_at_ = round_;
+        }
         ++asked_;
         sure_ *= p;
         if (sure_ * round_ms(n + 1) <= tokens_ * more_ * one_) return false;

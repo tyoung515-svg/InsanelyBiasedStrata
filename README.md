@@ -18,6 +18,7 @@ A fork of [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) (which 
   - Leading dense FFN + DeepSeek-V3/BailingMoE3 grouped top-k MoE routing (`expert_group_count` / `expert_group_used_count`) + shared expert, with shared VRAM expert slots across loop passes.
   - Isolated per-pass KDA and MLA caches with FP32 cross-pass depth-attention (`loop_mix`) and rank-*r* forget/gain gates (`loop_cat_rms_norm`, `loop_gate_apply`), plus `--loop-count N` / `STRATA_LOOP_COUNT` / `LLAMA_LOOP_COUNT` ablation override.
   - Whole-model CUDA graph capture for both `n = 1` decode and `--window` speculative n-gram lookup decode.
+  - **DFlash Parallel Block-Diffusion Drafter (`--draft-model`):** native support for `inclusionAI/Ling-3.0-tiny-UBTree`'s 5-layer DFlash backbone (converted via `tools/convert_dflash_gguf.py` to a 345 MiB GGUF, quantized to `Q4_0` in VRAM via `kGuessMat`), tapping target residuals `[4, 8, 12, 16, 22]` (Pass 0 on looped models, configurable via `STRATA_DFLASH_PASS=0|1`), batched `lm_head` across all draft slots (`draft_cached`), full `fp16`/`q8_0`/`q4_0`/`iq4_nl` KV + prompt-cache support. Boosts `WebBrain-LingLoop-8B` from `133 tok/s` → **`148–177 tok/s`** (`66–88%` draft acceptance across math/code/prose) and OG `Ling-3.0-tiny` to **`221–230 tok/s`**.
 - **Fast Tensor-Core MLA Attention (`kernels_bailing.cu`)**:
   - Prefill: tiled cuBLAS FP16 Tensor-Core GEMMs with FP32 accumulation (`CUBLAS_COMPUTE_32F`), fused online softmax, and on-the-fly tile dequantization for quantized MLA caches (`q8_0`, `q4_0`, `iq4_nl`).
   - Decode / Speculative Window: **`sm_80+` Tensor-Core (`mma.sync.aligned.m16n8k16.f32.f16.f16.f32`) split-KV MLA kernel** (8 warps/block, 128 splits, vectorized 128-bit `uint4` KV staging, shared-memory `IQ4_NL` LUT with zero constant-cache serialization, 1-step 256-thread softmax, empty-split fast exit; portable scalar fallback for `sm_75`). Keeps LingLoop-8B above **103–106 tok/s even at 120K context** (`1.82×–2.09×` faster than scalar MLA).
@@ -58,6 +59,7 @@ Serve a **`bailingmoe3` / `bailingmoe3_loop`** GGUF:
   --alias lingloop-8b-loopud-q6-v2 --host 127.0.0.1 --port 8099 `
   --jinja --chat-template-file tools\bailing_v3.jinja `
   -- --model path\to\WebBrain-LingLoop-8B-A1.3B-LoopUD-Q6_v2.gguf `
+     --draft-model path\to\dflash-Ling-3.0-tiny-F16.gguf `
      --kv q8_0 --max-context 131072 --conversation-cache-mib 2048
 ```
 
@@ -88,7 +90,7 @@ Serve a **`bailingmoe3` / `bailingmoe3_loop`** GGUF:
 | **`iq4_nl`** (`iq4nl`) | 7,543 MiB (**-1,020 MiB**) | 133.5 tok/s | **122.5 tok/s** (PASS) | **118.6 tok/s** (PASS) | **104.8 tok/s** (PASS) | 3,065 / 1,906 / 1,124 tok/s |
 | **`q4_0`** (`q4`) | 7,565 MiB (**-1,020 MiB**) | 131.9 tok/s | **121.8 tok/s** (PASS) | **115.6 tok/s** (PASS) | **104.8 tok/s** (PASS) | 2,900 / 1,834 / 1,133 tok/s |
 
-*(100% of routed experts — 2,944 / 2,944 — stay in VRAM; previous scalar MLA decode was 100.1 / 80.6 / 56.8 tok/s at 32K / 64K / 120K in FP16. Adding `--window 8` speculative n-gram lookup reaches 145–176+ tok/s on repeated spans.)*
+*(100% of routed experts — 2,944 / 2,944 — stay in VRAM; previous scalar MLA decode was 100.1 / 80.6 / 56.8 tok/s at 32K / 64K / 120K in FP16. With `--draft-model dflash-Ling-3.0-tiny-F16.gguf` + `--kv q8_0` + `--window 8`, `WebBrain-LingLoop-8B` reaches **169–177 tok/s** on math, **158–164 tok/s** on Python coding, and **148–154 tok/s** on prose with **66–88% draft acceptance**, while OG `Ling-3.0-tiny-Q6_K` reaches **221–230 tok/s**.)*
 
 ---
 

@@ -25,21 +25,98 @@ constexpr float kLoopNormEps = 1e-6f;
 
 }  // namespace
 
+BailingMoe3::~BailingMoe3() {
+    if (d_h_guesses_) cudaFreeHost(d_h_guesses_);
+}
+
 void BailingMoe3::begin_pass() {
     blocks_.assign(layers_.size(), Block{});
+    dblocks_.assign((size_t) d_n_layer_, DFlashBlock{});
     n_kda_slots_ = n_mla_slots_ = 0;
     gate_rank_kda_ = 0;
     active_pass_ = 0;
 }
 
+void BailingMoe3::load_dflash_shape() {
+    const Shards& g = *dg_;
+    const std::string file = opt_.draft_model;
+    auto need = [&](bool ok, const std::string& what) {
+        if (!ok) throw std::runtime_error(file + " is not a valid DFlash draft model for bailingmoe3: " + what);
+    };
+    auto req_u = [&](const char* k) -> int {
+        const MetaValue* v = g.get(k);
+        need(v != nullptr && v->is_num(), std::string("missing ") + k);
+        return (int) v->u;
+    };
+    auto req_f = [&](const char* k) -> float {
+        const MetaValue* v = g.get(k);
+        need(v != nullptr && v->is_num(), std::string("missing ") + k);
+        return (float) v->num();
+    };
+    const MetaValue* arch = g.get("general.architecture");
+    need(arch && arch->s == "dflash", "general.architecture is not 'dflash'");
+
+    d_n_layer_ = req_u("dflash.block_count");
+    const int d_embd = req_u("dflash.embedding_length");
+    d_ff_ = req_u("dflash.feed_forward_length");
+    d_n_head_ = req_u("dflash.attention.head_count");
+    d_n_kv_ = req_u("dflash.attention.head_count_kv");
+    d_head_dim_ = req_u("dflash.attention.key_length");
+    d_eps_ = req_f("dflash.attention.layer_norm_rms_epsilon");
+    const float rope_base = req_f("dflash.rope.freq_base");
+    d_rope_scale_ = std::pow(rope_base, -2.f / (float) d_head_dim_);
+    d_block_size_ = req_u("dflash.block_size");
+    d_mask_tok_ = req_u("dflash.mask_token_id");
+
+    const MetaValue* taps = g.get("dflash.target_layer_ids");
+    need(taps && taps->type == MetaType::ARRAY && !taps->items.empty(), "missing dflash.target_layer_ids");
+    d_tap_layers_.clear();
+    for (const MetaValue& it : taps->items) d_tap_layers_.push_back((int) it.u);
+    d_n_taps_ = (int) d_tap_layers_.size();
+
+    need(d_embd == n_embd_, "embedding_length mismatch (" + std::to_string(d_embd) + " vs " + std::to_string(n_embd_) + ")");
+    need(d_n_layer_ > 0 && d_ff_ > 0 && d_n_head_ > 0 && d_n_kv_ > 0 && d_n_head_ % d_n_kv_ == 0 && d_head_dim_ > 0,
+         "invalid attention/FFN geometry");
+    need(!kv_is_quant(opt_.kv_format) || ((d_n_kv_ * d_head_dim_) % 32 == 0),
+         "quantized KV requires dflash kv_heads * head_dim to be a multiple of 32");
+    need(d_block_size_ >= 2 && d_block_size_ <= 32, "dflash.block_size must be in [2, 32]");
+    need(d_mask_tok_ >= 0 && d_mask_tok_ < n_vocab_, "dflash.mask_token_id out of vocab range");
+
+    d_tap_idx_.assign((size_t) n_layer_, -1);
+    for (int t = 0; t < d_n_taps_; ++t) {
+        const int il = d_tap_layers_[(size_t) t];
+        need(il >= 0 && il < n_layer_ && d_tap_idx_[(size_t) il] < 0,
+             "invalid or duplicate layer id in dflash.target_layer_ids");
+        d_tap_idx_[(size_t) il] = t;
+    }
+
+    // Default to Pass 0 on looped models: core layers [4, 8, 12, 16] stay closest to un-looped OG Ling-3.0-tiny.
+    d_tap_pass_ = 0;
+    if (const char* env = std::getenv("STRATA_DFLASH_PASS"); env && has_loop()) {
+        d_tap_pass_ = std::clamp(std::atoi(env), 0, n_passes_run_ - 1);
+    }
+    // Cap DFlash block to the verification window (default 8) so each draft GEMM runs in 1 batched launch instead of 2.
+    const int win_b = opt_.window > 0 ? opt_.window : 8;
+    const int file_b = d_block_size_;
+    d_block_size_ = std::min(file_b, std::max(2, win_b));
+    if (const char* env = std::getenv("STRATA_DFLASH_BLOCK")) {
+        const int req_b = std::atoi(env);
+        if (req_b >= 2 && req_b <= file_b) d_block_size_ = req_b;
+    }
+    std::fprintf(stderr, "strata-poly: bailingmoe3 DFlash drafter: %d layers, block=%d, mask=%d, taps=%d, tap_pass=%d\n",
+                 d_n_layer_, d_block_size_, d_mask_tok_, d_n_taps_, d_tap_pass_);
+}
+
 void BailingMoe3::load_geometry() {
+    // Stash external --draft-model before load_shape() so Engine does not require a blk.N.nextn.* tensor inside it.
+    std::unique_ptr<Shards> other = std::move(dg_);
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto need = [](bool ok, const char* what) {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
     };
 
-    // Disable MTP draft block for now on bailingmoe3 / bailingmoe3_loop (trunk runs directly).
+    // Disable built-in MTP block on bailingmoe3; external DFlash drafter is loaded below if provided.
     if (draft_) {
         draft_ = false;
         block_layer_ = false;
@@ -128,6 +205,41 @@ void BailingMoe3::load_geometry() {
                              req, n_passes_file_);
             }
         }
+    }
+
+    if (other) {
+        dg_ = std::move(other);
+        load_dflash_shape();
+        block_ = dg_.get();
+        block_layer_ = false;
+        dflash_ = true;
+        draft_ = true;
+    }
+}
+
+void BailingMoe3::load_drafter() {
+    if (!dflash_) return;
+    const Shards& g = *dg_;
+    auto up = [&](const std::string& name, int64_t a, int64_t b, Want w) {
+        return upload(g.find(name), name, a, b, w);
+    };
+    d_fc_ = up("dflash.fc.weight", (int64_t) d_n_taps_ * n_embd_, n_embd_, kGuessMat);
+    d_hnorm_ = up("dflash.hidden_norm.weight", n_embd_, 1, kF32);
+    d_norm_ = up("dflash.output_norm.weight", n_embd_, 1, kF32);
+    for (int l = 0; l < d_n_layer_; ++l) {
+        DFlashBlock& D = dblocks_[(size_t) l];
+        const std::string p = "dflash.blk." + std::to_string(l) + ".";
+        D.attn_norm = up(p + "attn_norm.weight", n_embd_, 1, kF32);
+        D.wq = up(p + "attn_q.weight", n_embd_, (int64_t) d_n_head_ * d_head_dim_, kGuessMat);
+        D.wk = up(p + "attn_k.weight", n_embd_, (int64_t) d_n_kv_ * d_head_dim_, kGuessMat);
+        D.wv = up(p + "attn_v.weight", n_embd_, (int64_t) d_n_kv_ * d_head_dim_, kGuessMat);
+        D.q_norm = up(p + "attn_q_norm.weight", d_head_dim_, 1, kF32);
+        D.k_norm = up(p + "attn_k_norm.weight", d_head_dim_, 1, kF32);
+        D.wo = up(p + "attn_output.weight", (int64_t) d_n_head_ * d_head_dim_, n_embd_, kGuessMat);
+        D.ffn_norm = up(p + "ffn_norm.weight", n_embd_, 1, kF32);
+        D.ffn_gate = up(p + "ffn_gate.weight", n_embd_, d_ff_, kGuessMat);
+        D.ffn_up = up(p + "ffn_up.weight", n_embd_, d_ff_, kGuessMat);
+        D.ffn_down = up(p + "ffn_down.weight", d_ff_, n_embd_, kGuessMat);
     }
 }
 
@@ -246,8 +358,9 @@ size_t BailingMoe3::recurrent_floats() const {
 }
 
 int BailingMoe3::widest() const {
+    const int d_wide = dflash_ ? std::max({d_n_taps_ * n_embd_, d_n_head_ * d_head_dim_, d_ff_}) : 0;
     return std::max({d_inner_, n_head_ * mla_k_, n_head_ * mla_v_, q_rank_, mla_k_cache_, (int) gate_rank_kda_,
-                     looped_ ? 2 * n_embd_ : n_embd_});
+                     looped_ ? 2 * n_embd_ : n_embd_, d_wide});
 }
 
 void BailingMoe3::alloc_caches() {
@@ -281,6 +394,23 @@ void BailingMoe3::alloc_caches() {
                 st += conv_n;
                 B.s[(size_t) p] = st;
                 st += s_n;
+            }
+        }
+    }
+    if (dflash_ && !next_) {
+        const size_t d_elems = (size_t) d_n_kv_ * d_head_dim_;
+        const size_t d_row = d_elems * sizeof(uint16_t);
+        const size_t d_crow = kv_codes_bytes(opt_.kv_format, d_elems);
+        const size_t d_srow = (d_elems / 32) * sizeof(uint16_t);
+        for (DFlashBlock& D : dblocks_) {
+            if (qkv) {
+                D.k_codes = (int8_t*) kv_alloc(d_crow, 1);
+                D.k_scales = (uint16_t*) kv_alloc(d_srow, 1);
+                D.v_codes = (int8_t*) kv_alloc(d_crow, 1);
+                D.v_scales = (uint16_t*) kv_alloc(d_srow, 1);
+            } else {
+                D.k = (uint16_t*) kv_alloc(d_row, 1);
+                D.v = (uint16_t*) kv_alloc(d_row, 1);
             }
         }
     }
@@ -334,6 +464,32 @@ void BailingMoe3::assign_scratch() {
         loop_f_ = fbuf(n * n_embd_);
         loop_g_ = fbuf(n * n_embd_);
     }
+
+    // DFlash scratch
+    if (dflash_ && !next_) {
+        const size_t b = (size_t) d_block_size_;
+        const size_t nw = (size_t) std::max(1, opt_.window);
+        const size_t kv_rows = std::max(n, b);
+        d_aux_ = fbuf(n * (size_t) d_n_taps_ * n_embd_);
+        d_aux_win_ = fbuf(nw * (size_t) d_n_taps_ * n_embd_);
+        d_ctx_ = fbuf(n * n_embd_);
+        d_h_ = fbuf(b * n_embd_);
+        d_out_ = fbuf(b * n_embd_);
+        d_xn_ = fbuf(b * n_embd_);
+        d_cur_ = fbuf(b * n_embd_);
+        d_q_ = fbuf(b * (size_t) d_n_head_ * d_head_dim_);
+        d_k_ = fbuf(kv_rows * (size_t) d_n_kv_ * d_head_dim_);
+        d_v_ = fbuf(kv_rows * (size_t) d_n_kv_ * d_head_dim_);
+        d_ao_ = fbuf(b * (size_t) d_n_head_ * d_head_dim_);
+        d_g_ = fbuf(b * (size_t) d_ff_);
+        d_u_ = fbuf(b * (size_t) d_ff_);
+        d_f_ = fbuf(b * (size_t) d_ff_);
+        d_score_chunk_ = std::min(4, d_block_size_);
+        d_score_ = fbuf((size_t) d_score_chunk_ * (size_t) d_n_head_ * (size_t) opt_.max_context);
+        if (!d_h_guesses_) {
+            ck(cudaMallocHost(&d_h_guesses_, 32 * sizeof(Likeliest)), "dflash pinned guesses");
+        }
+    }
 }
 
 void BailingMoe3::save_layer(int il, int64_t, uint8_t* dst) {
@@ -352,7 +508,15 @@ size_t BailingMoe3::card_row_bytes() const {
                                 ? (kv_codes_bytes(opt_.kv_format, (size_t) mla_k_cache_) +
                                    (size_t) (mla_k_cache_ / 32) * sizeof(uint16_t))
                                 : (size_t) mla_k_cache_ * sizeof(uint16_t);
-    return (size_t) n_mla_slots_ * per_slot;
+    size_t total = (size_t) n_mla_slots_ * per_slot;
+    if (dflash_ && !next_) {
+        const size_t d_elems = (size_t) d_n_kv_ * d_head_dim_;
+        const size_t d_per = kv_is_quant(opt_.kv_format)
+                                 ? 2 * (kv_codes_bytes(opt_.kv_format, d_elems) + (d_elems / 32) * sizeof(uint16_t))
+                                 : 2 * d_elems * sizeof(uint16_t);
+        total += (size_t) d_n_layer_ * d_per;
+    }
+    return total;
 }
 
 void BailingMoe3::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
@@ -381,6 +545,29 @@ void BailingMoe3::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
                 ck(cudaMemcpy(dst, (const uint8_t*) B.lat[(size_t) p] + at * row, rows * row, cudaMemcpyDeviceToHost),
                    "save rows");
                 dst += rows * row;
+            }
+        }
+    }
+    if (dflash_ && !next_ && rows > 0) {
+        const size_t d_elems = (size_t) d_n_kv_ * d_head_dim_;
+        const size_t drow = d_elems * sizeof(uint16_t);
+        const size_t dcrow = kv_codes_bytes(opt_.kv_format, d_elems);
+        const size_t dsrow = (d_elems / 32) * sizeof(uint16_t);
+        for (const DFlashBlock& D : dblocks_) {
+            if (qkv) {
+                ck(cudaMemcpy(dst, (const uint8_t*) D.k_codes + at * dcrow, rows * dcrow, cudaMemcpyDeviceToHost), "save rows");
+                dst += rows * dcrow;
+                ck(cudaMemcpy(dst, (const uint8_t*) D.k_scales + at * dsrow, rows * dsrow, cudaMemcpyDeviceToHost), "save rows");
+                dst += rows * dsrow;
+                ck(cudaMemcpy(dst, (const uint8_t*) D.v_codes + at * dcrow, rows * dcrow, cudaMemcpyDeviceToHost), "save rows");
+                dst += rows * dcrow;
+                ck(cudaMemcpy(dst, (const uint8_t*) D.v_scales + at * dsrow, rows * dsrow, cudaMemcpyDeviceToHost), "save rows");
+                dst += rows * dsrow;
+            } else {
+                ck(cudaMemcpy(dst, (const uint8_t*) D.k + at * drow, rows * drow, cudaMemcpyDeviceToHost), "save rows");
+                dst += rows * drow;
+                ck(cudaMemcpy(dst, (const uint8_t*) D.v + at * drow, rows * drow, cudaMemcpyDeviceToHost), "save rows");
+                dst += rows * drow;
             }
         }
     }
@@ -414,6 +601,29 @@ void BailingMoe3::load_card_rows(const uint8_t* src, int64_t from, int64_t count
                               cudaMemcpyHostToDevice),
                    "load rows");
                 src += all * row;
+            }
+        }
+    }
+    if (dflash_ && !next_ && rows > 0) {
+        const size_t d_elems = (size_t) d_n_kv_ * d_head_dim_;
+        const size_t drow = d_elems * sizeof(uint16_t);
+        const size_t dcrow = kv_codes_bytes(opt_.kv_format, d_elems);
+        const size_t dsrow = (d_elems / 32) * sizeof(uint16_t);
+        for (DFlashBlock& D : dblocks_) {
+            if (qkv) {
+                ck(cudaMemcpy((uint8_t*) D.k_codes + at * dcrow, src + skip * dcrow, rows * dcrow, cudaMemcpyHostToDevice), "load rows");
+                src += all * dcrow;
+                ck(cudaMemcpy((uint8_t*) D.k_scales + at * dsrow, src + skip * dsrow, rows * dsrow, cudaMemcpyHostToDevice), "load rows");
+                src += all * dsrow;
+                ck(cudaMemcpy((uint8_t*) D.v_codes + at * dcrow, src + skip * dcrow, rows * dcrow, cudaMemcpyHostToDevice), "load rows");
+                src += all * dcrow;
+                ck(cudaMemcpy((uint8_t*) D.v_scales + at * dsrow, src + skip * dsrow, rows * dsrow, cudaMemcpyHostToDevice), "load rows");
+                src += all * dsrow;
+            } else {
+                ck(cudaMemcpy((uint8_t*) D.k + at * drow, src + skip * drow, rows * drow, cudaMemcpyHostToDevice), "load rows");
+                src += all * drow;
+                ck(cudaMemcpy((uint8_t*) D.v + at * drow, src + skip * drow, rows * drow, cudaMemcpyHostToDevice), "load rows");
+                src += all * drow;
             }
         }
     }
@@ -562,12 +772,25 @@ void BailingMoe3::layer_head(Layer& L, int il, int n) {
         dense_ffn(B, il, n);
         dbg("ffn", il, fo_, n_embd_);
         axpy(fo_, 1.f, r_, n * n_embd_, true, st_);
+        maybe_tap_dflash(il, n);
     } else if (!batched(L, n)) {
         moe_router(L, n);
     }
 }
 
-void BailingMoe3::layer_tail(Layer&, int, int n) { axpy(fo_, 1.f, r_, n * n_embd_, true, st_); }
+void BailingMoe3::layer_tail(Layer&, int il, int n) {
+    axpy(fo_, 1.f, r_, n * n_embd_, true, st_);
+    maybe_tap_dflash(il, n);
+}
+
+void BailingMoe3::maybe_tap_dflash(int il, int n) {
+    if (!dflash_ || next_ || il < 0 || il >= (int) d_tap_idx_.size()) return;
+    const int tap = d_tap_idx_[(size_t) il];
+    if (tap < 0) return;
+    const bool in_core = has_loop() && il >= core_start_ && il < core_end_;
+    if (in_core && active_pass_ != d_tap_pass_) return;
+    dflash_scatter_aux(r_, windowed_ ? d_aux_win_ : d_aux_, n_embd_, d_n_taps_, tap, n, st_);
+}
 
 void BailingMoe3::shift_rows(ptrdiff_t by) {
     Engine::shift_rows(by);
@@ -579,10 +802,137 @@ void BailingMoe3::shift_rows(ptrdiff_t by) {
             if (key_stack_[b]) key_stack_[b] += by * core_stride;
         }
     }
+    if (dflash_ && !next_) {
+        const ptrdiff_t aux_stride = (ptrdiff_t) d_n_taps_ * n_embd_;
+        if (d_aux_) d_aux_ += by * aux_stride;
+        if (d_aux_win_) d_aux_win_ += by * aux_stride;
+    }
 }
 
 void BailingMoe3::output_rows(int first, int rows, float* h) {
     rms_norm(r_ + (size_t) first * n_embd_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
+}
+
+void BailingMoe3::draft_rows(const int32_t*, int, int n) {
+    ahead_pos_ = -1;
+    if (!dflash_ || next_ || n <= 0) return;
+    // Commit all n target context rows (ignoring `first`: DFlash draft_step only writes ephemeral block KVs).
+    // When called from keep(), win_ > 0 so d_aux_win_ holds the window's tapped target features untouched by any re-run.
+    const float* aux_src = (win_ > 0) ? d_aux_win_ : d_aux_;
+    const bool qkv = kv_is_quant(opt_.kv_format);
+    const int kkind = kv_kind(opt_.kv_format);
+    const int kv_width = d_n_kv_ * d_head_dim_;
+
+    lin(d_fc_, aux_src, d_ctx_, n);
+    rms_norm(d_ctx_, fp(d_hnorm_), d_ctx_, n_embd_, n, d_eps_, st_);
+    const void* ctx_q = nullptr;
+    if (n < kStageRows) {
+        kernels::native_quantize_q8_1(d_ctx_, xq_, n_embd_ * n, 1, st_);
+        ctx_q = xq_;
+    }
+    for (int l = 0; l < d_n_layer_; ++l) {
+        DFlashBlock& D = dblocks_[(size_t) l];
+        lin(D.wk, d_ctx_, d_k_, n, ctx_q);
+        lin(D.wv, d_ctx_, d_v_, n, ctx_q);
+        head_norm_rope(d_k_, d_head_dim_, fp(D.k_norm), d_k_, d_head_dim_, d_n_kv_, d_head_dim_, d_rope_scale_, pos_,
+                       n, d_eps_, st_);
+        if (qkv) {
+            store_kv_q(d_k_, D.k_codes, D.k_scales, kv_width, pos_, n, kkind, st_);
+            store_kv_q(d_v_, D.v_codes, D.v_scales, kv_width, pos_, n, kkind, st_);
+        } else {
+            store_f16(d_k_, D.k, kv_width, pos_, n, st_);
+            store_f16(d_v_, D.v, kv_width, pos_, n, st_);
+        }
+    }
+}
+
+void BailingMoe3::draft_step(int32_t token, int i) {
+    int32_t tok = 0;
+    float p = 0.f;
+    draft_cached(token, i, &tok, &p);
+}
+
+bool BailingMoe3::draft_cached(int32_t token, int i, int32_t* out_tok, float* out_prob) {
+    if (!dflash_ || next_) return false;
+    if (i > 0 && i < d_cached_n_) {
+        *out_tok = d_h_guesses_[i].token;
+        *out_prob = d_h_guesses_[i].prob;
+        return true;
+    }
+    ck(cudaStreamSynchronize(cs(st_)), "dflash draft");
+    const int B = (int) std::min<int64_t>((int64_t) d_block_size_, opt_.max_context - pos_);
+    d_block_valid_ = B;
+    const int n_pred = std::min({B - 1, std::max(0, opt_.window - 1), 32});
+    d_cached_n_ = n_pred;
+    if (n_pred <= 0) {
+        *out_tok = 0;
+        *out_prob = 0.f;
+        return true;
+    }
+    cover(pos_ + B);
+    // Embed anchor token at slot 0 and mask_token_id at slots 1..B-1 using the target embedding table.
+    for (int off = 0; off < B; off += rows_) {
+        const int m = std::min(rows_, B - off);
+        if (off > 0) ck(cudaStreamSynchronize(cs(st_)), "dflash embed");
+        for (int b = 0; b < m; ++b) {
+            const int32_t tok = (off + b == 0) ? token : d_mask_tok_;
+            input(tok, pos_ + off + b, h_r_ + (size_t) b * n_embd_);
+        }
+        copy2(h_r_, d_h_ + (size_t) off * n_embd_, m * n_embd_, nullptr, nullptr, 0, st_);
+    }
+
+    const bool qkv = kv_is_quant(opt_.kv_format);
+    const int kkind = kv_kind(opt_.kv_format);
+    const int kv_width = d_n_kv_ * d_head_dim_;
+    const float scale = 1.f / std::sqrt((float) d_head_dim_);
+
+    for (int l = 0; l < d_n_layer_; ++l) {
+        DFlashBlock& D = dblocks_[(size_t) l];
+        rms_norm(d_h_, fp(D.attn_norm), d_xn_, n_embd_, B, d_eps_, st_);
+        kernels::native_quantize_q8_1(d_xn_, xq_, n_embd_ * B, 1, st_);
+        lin(D.wq, d_xn_, d_q_, B, xq_);
+        lin(D.wk, d_xn_, d_k_, B, xq_);
+        lin(D.wv, d_xn_, d_v_, B, xq_);
+        head_norm_rope(d_q_, d_head_dim_, fp(D.q_norm), d_q_, d_head_dim_, d_n_head_, d_head_dim_, d_rope_scale_,
+                       pos_, B, d_eps_, st_);
+        head_norm_rope(d_k_, d_head_dim_, fp(D.k_norm), d_k_, d_head_dim_, d_n_kv_, d_head_dim_, d_rope_scale_,
+                       pos_, B, d_eps_, st_);
+        if (qkv) {
+            store_kv_q(d_k_, D.k_codes, D.k_scales, kv_width, pos_, B, kkind, st_);
+            store_kv_q(d_v_, D.v_codes, D.v_scales, kv_width, pos_, B, kkind, st_);
+        } else {
+            store_f16(d_k_, D.k, kv_width, pos_, B, st_);
+            store_f16(d_v_, D.v, kv_width, pos_, B, st_);
+        }
+        const Kvq8 kq = qkv ? Kvq8{D.k_codes, D.k_scales, kkind} : Kvq8{};
+        const Kvq8 vq = qkv ? Kvq8{D.v_codes, D.v_scales, kkind} : Kvq8{};
+        attend(d_q_, qkv ? nullptr : D.k, qkv ? nullptr : D.v, pos_, B, d_score_, d_score_chunk_, d_ao_,
+               d_head_dim_, d_n_head_, d_n_kv_, scale, st_, 0, 0, true, nullptr, 0, 0, kq, vq);
+        lin(D.wo, d_ao_, d_cur_, B);
+        axpy(d_cur_, 1.f, d_h_, B * n_embd_, true, st_);
+
+        rms_norm(d_h_, fp(D.ffn_norm), d_xn_, n_embd_, B, d_eps_, st_);
+        kernels::native_quantize_q8_1(d_xn_, xq_, n_embd_ * B, 1, st_);
+        lin(D.ffn_gate, d_xn_, d_g_, B, xq_);
+        lin(D.ffn_up, d_xn_, d_u_, B, xq_);
+        swiglu_clamp(d_g_, d_u_, d_f_, B * d_ff_, INFINITY, st_);
+        lin(D.ffn_down, d_f_, d_cur_, B);
+        axpy(d_cur_, 1.f, d_h_, B * n_embd_, true, st_);
+    }
+    rms_norm(d_h_, fp(d_norm_), d_out_, n_embd_, B, d_eps_, st_);
+
+    // Batched lm_head across all n_pred draft slots in one weight pass (reads output.weight once instead of n_pred times).
+    Dev head = output_;
+    const int d_rows = Engine::draft_rows();
+    head.n_out = d_rows;
+    lin(head, d_out_ + (size_t) n_embd_, wlogits_, n_pred);
+    for (int k = 0; k < n_pred; ++k) {
+        likeliest(wlogits_ + (size_t) k * d_rows, d_rows, d_h_guesses_ + k, st_);
+    }
+    ck(cudaStreamSynchronize(cs(st_)), "dflash guesses");
+    *out_tok = d_h_guesses_[0].token;
+    *out_prob = d_h_guesses_[0].prob;
+    return true;
 }
 
 void BailingMoe3::route(int il, const float* logits, int32_t, int* ids, float* w, float* probs) const {

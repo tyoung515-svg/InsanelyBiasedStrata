@@ -1045,6 +1045,16 @@ __global__ void bailing_route_grouped_kernel(const float* __restrict__ logits, i
     }
 }
 
+__global__ void dflash_scatter_aux_kernel(const float* __restrict__ src, float* __restrict__ dst,
+                                          int n_embd, int n_taps, int tap_idx, int rows) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = size_t(rows) * size_t(n_embd);
+    if (idx >= total) return;
+    const size_t r = idx / size_t(n_embd);
+    const size_t d = idx % size_t(n_embd);
+    dst[(r * size_t(n_taps) + size_t(tap_idx)) * size_t(n_embd) + d] = src[idx];
+}
+
 }  // namespace
 
 void bailing_split_nope(const float* q_all, float* q_nope, int head_dim, int nope_dim, int n_heads_total,
@@ -1255,6 +1265,13 @@ void bailing_route_grouped(const float* logits, int n_expert, int n_used, int n_
     bailing_route_grouped_kernel<<<rows, WARP, 0, cs(stream)>>>(
         logits, n_expert, n_used, n_groups, n_group_used, gate, bias, norm, w_scale, ids, w);
     ck("bailing_route_grouped");
+}
+
+void dflash_scatter_aux(const float* src, float* dst, int n_embd, int n_taps, int tap_idx, int rows, void* stream) {
+    const size_t total = size_t(rows) * size_t(n_embd);
+    if (!total) return;
+    dflash_scatter_aux_kernel<<<grid(total, 256), 256, 0, cs(stream)>>>(src, dst, n_embd, n_taps, tap_idx, rows);
+    ck("dflash_scatter_aux");
 }
 
 }  // namespace strata::poly

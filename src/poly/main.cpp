@@ -499,11 +499,13 @@ struct Session {
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
                 if (ask) {
                     int n_d = 0;
-                    for (int32_t from = t; n_d < std::min(most, kBlockWindow) - 1 && guesses.wants(n_d); from = d[n_d++]) {
+                    const bool par = engine.draft_parallel();
+                    const int d_cap = std::min(most, std::max(kBlockWindow, engine.draft_window())) - 1;
+                    for (int32_t from = t; n_d < d_cap && guesses.wants(n_d, par); from = d[n_d++]) {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);
-                        if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
+                        if (!guesses.takes(n_d, p, ms_since(asked_at), par)) break;
                     }
                     use = policy.choose(1 + n_d, k, match);
                 }
