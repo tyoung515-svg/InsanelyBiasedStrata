@@ -29,7 +29,7 @@ add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Z7>)
   add_link_options(/DEBUG /OPT:REF /OPT:ICF)
 endif()
 
@@ -2274,7 +2274,10 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
              LLAMA_USE_PREBUILT_UI LLAMA_OPENSSL LLAMA_LLGUIDANCE LLAMA_ALL_WARNINGS LLAMA_CURL)
     set(${_o} OFF CACHE BOOL "" FORCE)
   endforeach()
+  set(_strata_saved_cxx_standard ${CMAKE_CXX_STANDARD})
+  set(CMAKE_CXX_STANDARD 17)
   add_subdirectory(${STRATA_GGML_DIR} ${CMAKE_BINARY_DIR}/llama.cpp EXCLUDE_FROM_ALL)
+  set(CMAKE_CXX_STANDARD ${_strata_saved_cxx_standard})
 
   # The engine-agnostic files of llama.cpp's tools/server, compiled as they are from the submodule: the HTTP layer,
   # the task queue, the task and result types with their OpenAI JSON, request parsing and SSE formatting, the request

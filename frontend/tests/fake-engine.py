@@ -17,8 +17,10 @@ Environment variables choose the answers, so one script covers the cases:
   FAKE_PROMPT_N   if set, lie about the prompt size in DONE (mismatch test)
 """
 import os
+import queue
 import select
 import sys
+import threading
 import time
 
 out = sys.stdout
@@ -36,24 +38,55 @@ say("READY %s%s" % (env("FAKE_CONTEXT", "4096"), "" if env("FAKE_NO_STOP") else 
 first = True
 pending = []  # lines read while checking for STOP that are not STOP/QUIT
 
+if sys.platform == "win32":
+    _in_q = queue.Queue()
+
+    def _stdin_pump():
+        for raw in sys.stdin:
+            _in_q.put(raw)
+        _in_q.put(None)
+
+    threading.Thread(target=_stdin_pump, daemon=True).start()
+
 
 def readline():
     if pending:
         return pending.pop(0)
+    if sys.platform == "win32":
+        line = _in_q.get()
+        if line is None:
+            sys.exit(0)
+        return line.rstrip("\r\n")
     line = sys.stdin.readline()
     if line == "":
         sys.exit(0)
-    return line.rstrip("\n")
+    return line.rstrip("\r\n")
 
 
 def stop_requested():
     """Consume what is readable now; True if a STOP was among it."""
     stop = False
+    if sys.platform == "win32":
+        while True:
+            try:
+                line = _in_q.get_nowait()
+            except queue.Empty:
+                break
+            if line is None:
+                sys.exit(0)
+            line = line.rstrip("\r\n")
+            if line == "STOP":
+                stop = True
+            elif line == "QUIT":
+                sys.exit(0)
+            else:
+                pending.append(line)
+        return stop
     while select.select([sys.stdin], [], [], 0)[0]:
         line = sys.stdin.readline()
         if line == "":
             sys.exit(0)
-        line = line.rstrip("\n")
+        line = line.rstrip("\r\n")
         if line == "STOP":
             stop = True
         elif line == "QUIT":
