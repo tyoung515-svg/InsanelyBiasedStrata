@@ -1,6 +1,58 @@
+# InsanelyBiased Strata
+
+A fork of [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) (which is a fork of [PolyStrata](https://github.com/VecSzn/PolyStrata), which is a fork of [Strata](https://github.com/Niko1221/Strata) — we're four forks deep now), adding:
+
+- **Native Windows (MSVC 2022 + CUDA) port** — Win32 process/pipe frontend (`unbiased-strata.exe`), CUDA engine (`strata-poly.exe`), and one-command PowerShell build (`.\build.ps1`).
+- **InclusionAI Ling-3.0-tiny (`bailingmoe3`) + Looped-Depth (`bailingmoe3_loop`) support in `strata-poly`**:
+  - Hybrid 3:1 KDA (Kimi Delta Attention, safe-gate decay) + dense MLA (interleaved RoPE, per-head sigmoid output gate).
+  - Leading dense FFN + DeepSeek-V3/BailingMoE3 grouped top-k MoE routing (`expert_group_count` / `expert_group_used_count`) + shared expert, with shared VRAM expert slots across loop passes.
+  - Isolated per-pass KDA and MLA caches with FP32 cross-pass depth-attention (`loop_mix`) and rank-*r* forget/gain gates (`loop_cat_rms_norm`, `loop_gate_apply`), plus `--loop-count N` / `STRATA_LOOP_COUNT` / `LLAMA_LOOP_COUNT` ablation override.
+  - Whole-model CUDA graph capture for both `n = 1` decode and `--window` speculative n-gram lookup decode.
+- **Fast MLA Attention**:
+  - Prefill: tiled cuBLAS FP16 Tensor-Core GEMMs with FP32 accumulation (`CUBLAS_COMPUTE_32F`) and fused online softmax.
+  - Decode / Speculative Window: shared-KV multi-head split-KV kernel (16 warps/block, 128-bit `uint4` cooperative KV staging, warp-level reductions, zero per-key `__syncthreads()`).
+- **Bailing V3 Tool-Calling Chat Template (`tools/bailing_v3.jinja`)**: fixes post-tool-call thinking when OpenAI-compatible clients omit `reasoning_content` on previous assistant tool turns.
+
+### Quick Start (Windows + CUDA)
+
+```powershell
+git clone https://github.com/tyoung515-svg/InsanelyBiasedStrata.git
+cd InsanelyBiasedStrata
+git submodule update --init
+
+.\build.ps1 build       # builds build\bin\unbiased-strata.exe and build\bin\strata-poly.exe
+.\build.ps1 test        # frontend + Win32 engine tests (no GPU needed)
+.\build.ps1 gpu-test    # CUDA kernel tests + end-to-end bailingmoe3 / bailingmoe3_loop parity
+```
+
+Serve a `bailingmoe3` or `bailingmoe3_loop` GGUF:
+
+```powershell
+.\build\bin\unbiased-strata.exe --engine strata-poly `
+  -m path\to\WebBrain-LingLoop-8B-A1.3B-LoopUD-Q6_v2.gguf `
+  --alias lingloop-8b-loopud-q6-v2 --host 127.0.0.1 --port 8099 `
+  --jinja --chat-template-file tools\bailing_v3.jinja `
+  -- --model path\to\WebBrain-LingLoop-8B-A1.3B-LoopUD-Q6_v2.gguf `
+     --max-context 131072 --conversation-cache-mib 2048
+```
+
+### Measured Throughput (`WebBrain-LingLoop-8B-A1.3B-LoopUD-Q6_v2.gguf`, RTX 4070 Ti SUPER 16 GB, `T=2` / 40 effective layers)
+
+| Context | Prefill (`tok/s`) | Pure Decode `--window 1` | Speculative Lookup `--window 8` |
+|---:|---:|---:|---:|
+| 1,024 | 3,975 | 130.9 tok/s | — |
+| 4,096 | 5,380 | 128.6 tok/s | — |
+| 12,288 | 4,644 | 117.4 tok/s | 176.5 tok/s |
+| 32,768 | 2,817 | 101.0 tok/s | 145.1 tok/s |
+| 65,536 | 1,840 | 80.0 tok/s | — |
+
+*(100% of routed experts — 2,944 / 2,944 — stay in VRAM with ~7.8 GiB still free at 64k context.)*
+
+---
+
 ## Credits and license
 
-The engines are PolyStrata's, by VecSzn and contributors, built on [Strata](https://github.com/Niko1221/Strata) by
+Built on [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) by robertkarl. The engines are PolyStrata's, by VecSzn and contributors, built on [Strata](https://github.com/Niko1221/Strata) by
 Niko1221. The front end is built from [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)'s server, common and
 mtmd code. Qwen3.8-Flash-Next and Qwen3.6-35B-A3B are by the Qwen team; the IQ3_XXS GSQ-RCO file is
 [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)'s, the Qwen3.6 files are
@@ -8,7 +60,7 @@ mtmd code. Qwen3.8-Flash-Next and Qwen3.6-35B-A3B are by the Qwen team; the IQ3_
 MIT License ([LICENSE](LICENSE)); some parts and every model have their own licenses
 ([which ones](docs/HOW_IT_WORKS.md#license)).
 
-# UnbiasedStrata 2 - note from a human.
+## Upstream UnbiasedStrata 2 - note from a human.
 
 
 Issues with Strata / PolyStrata:
