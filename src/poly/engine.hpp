@@ -129,6 +129,7 @@ struct Layer {
     int trade = -1;                    ///< layers with the same number can take each other's slots: same size
     int8_t card = -1;                  ///< a few tokens' experts routed and found on the card (moe_card()): 1 yes,
                                        ///< 0 no (the architecture routes this layer on the host), -1 not tried
+    bool full_cached = false;          ///< every routed expert of this layer is currently in VRAM (card_moe())
     // What a call of a few tokens hands the card, recorded (Engine::run()): by the call's tokens, and the head
     // also by Engine::head_key()
     std::vector<void*> heads;          ///< up to the router
@@ -326,10 +327,13 @@ protected:
     virtual void check_draft_block() {}
     /// The weights of what guesses ahead, to VRAM.  The engine's own: the draft block's parts beside its layer.
     virtual void load_drafter();
+    /// Floats of model hidden state saved per token for the draft block (n_embd_ for 1-stream, hc*n_embd_ for 4-stream).
+    virtual size_t draft_hidden_floats() const { return (size_t) n_embd_; }
     /// One guess (draft()): the token through what guesses ahead, its scores into logits_.  hn_'s first row is the
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
     virtual void draft_step(int32_t token, int i);
+    virtual void draft_rows(const int32_t* tokens, int first, int n);
     /// The floats of every recurrent layer's state together.  They are state_'s first.
     virtual size_t recurrent_floats() const = 0;
     /// Whether the recurrent layers leave their state after any tokens of a call, and not only after its first
@@ -419,8 +423,8 @@ protected:
     /// The other names of a tensor or a metadata key in the files of this architecture, or null.
     virtual const Names* tensor_alias(const char* name) const { (void) name; return nullptr; }
     virtual const Names* meta_alias(const char* key) const { (void) key; return nullptr; }
-    /// Looped-depth architectures (e.g. bailingmoe3_loop): core layers [loop_start(), loop_end()) run loop_passes()
-    /// times per token batch, sharing physical expert weights while keeping isolated per-pass attention/recurrent state.
+    /// Looped-depth architectures (e.g. bailingmoe3_loop, qwen4exp_loop): core layers [loop_start(), loop_end())
+    /// run loop_passes() times per token batch, sharing physical expert weights while keeping isolated per-pass state.
     virtual bool has_loop() const { return false; }
     virtual int loop_start() const { return 0; }
     virtual int loop_end() const { return 0; }
@@ -428,6 +432,14 @@ protected:
     virtual void set_loop_pass(int pass) { (void) pass; }
     virtual void on_loop_pass(int pass, int n) { (void) pass, (void) n; }
     virtual void on_loop_layer_done(int il, int pass, int n) { (void) il, (void) pass, (void) n; }
+    /// Architectures with custom head mixers (e.g. qwen4exp) omit output_norm.weight and upload their head in load_head().
+    virtual bool has_output_norm() const { return true; }
+    virtual void load_head() {}
+    /// Architectures with per-layer token embeddings (e.g. qwen4exp Engram PLE) receive each call's tokens before layers run.
+    virtual bool has_ple() const { return false; }
+    virtual void on_run_tokens(const int32_t* tokens, int64_t pos, int n) { (void) tokens, (void) pos, (void) n; }
+    virtual void on_reset() {}
+    virtual void on_copy_seq(int from, int to) { (void) from, (void) to; }
 
     // ---- what it builds on ----
     /// Whether layer il is this engine's: one of [lo_, hi_), or the draft block on the card that ends the model.
@@ -454,7 +466,6 @@ protected:
     void alloc();
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
-    void draft_rows(const int32_t* tokens, int first, int n);
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
@@ -476,6 +487,7 @@ protected:
     void moe_add(int n);
     template <class F>
     void* record(F&& work);
+    void* record_fn(const std::function<void()>& work);
     void moe_rows(Layer& L, int il, int n);
     void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false);
     void mind_memory();

@@ -544,6 +544,26 @@ struct strata_context_impl {
             want = std::atoi(val);
         }
         if (want <= 0) {
+            // Vocab-only fallback overrides general.architecture to "llama" for architectures unknown to llama.cpp
+            // (e.g. qwen4exp / qwen4exp_loop); read the real architecture and embedding_length from the GGUF header.
+            gguf_context_ptr meta(gguf_init_from_file(p.model.path.c_str(), {true, nullptr}));
+            if (meta) {
+                const int64_t ak = gguf_find_key(meta.get(), "general.architecture");
+                if (ak >= 0 && gguf_get_kv_type(meta.get(), ak) == GGUF_TYPE_STRING) {
+                    const std::string real_arch = gguf_get_val_str(meta.get(), ak);
+                    snprintf(arch, sizeof arch, "%s", real_arch.c_str());
+                    const int64_t ek = gguf_find_key(meta.get(), (real_arch + ".embedding_length").c_str());
+                    if (ek >= 0) {
+                        const enum gguf_type et = gguf_get_kv_type(meta.get(), ek);
+                        if (et == GGUF_TYPE_UINT32) want = (int32_t) gguf_get_val_u32(meta.get(), ek);
+                        else if (et == GGUF_TYPE_INT32) want = gguf_get_val_i32(meta.get(), ek);
+                        else if (et == GGUF_TYPE_UINT64) want = (int32_t) gguf_get_val_u64(meta.get(), ek);
+                        else if (et == GGUF_TYPE_INT64) want = (int32_t) gguf_get_val_i64(meta.get(), ek);
+                    }
+                }
+            }
+        }
+        if (want <= 0) {
             err = "cannot read the model's embedding width from " + p.model.path;
             return false;
         }
@@ -1661,12 +1681,19 @@ bool strata_context::load(common_params & params, std::string & err) {
             return id >= 0 && gguf_get_kv_type(meta.get(), id) == GGUF_TYPE_STRING
                 ? gguf_get_val_str(meta.get(), id) : "";
         };
-        if (meta_string("general.architecture") == "inkling2" || meta_string("general.architecture") == "inkling2_loop") {
+        const std::string arch = meta_string("general.architecture");
+        if (arch == "inkling2" || arch == "inkling2_loop") {
             const std::string pre = meta_string("tokenizer.ggml.pre");
             if (pre == "inkling2" || pre == "inkling" || pre == "gpt-4o") {
                 snprintf(ov[1].key, sizeof(ov[1].key), "%s", "tokenizer.ggml.pre");
                 ov[1].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
                 snprintf(ov[1].val_str, sizeof(ov[1].val_str), "%s", "granite-embed-multi-97m");
+            }
+        } else if (arch == "qwen4exp" || arch == "qwen4exp_loop") {
+            if (meta_string("tokenizer.ggml.pre") == "qwen4") {
+                snprintf(ov[1].key, sizeof(ov[1].key), "%s", "tokenizer.ggml.pre");
+                ov[1].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+                snprintf(ov[1].val_str, sizeof(ov[1].val_str), "%s", "qwen35");
             }
         }
         meta.reset();

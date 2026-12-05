@@ -771,10 +771,10 @@ __device__ __forceinline__ int block_before(int x, int* part, int* all) {
 // of the token's pools.  The block's shared memory holds the chosen pools and then their keys, n_top each.
 __global__ void __launch_bounds__(IDX_SELECT)
     idx_select_kernel(const float* __restrict__ score, int score_stride, int32_t* __restrict__ sel, int sel_stride,
-                      int n_top, int kpool, long long pos) {
+                      int n_top, int kpool, long long pos, const long long* __restrict__ at_dev) {
     extern __shared__ uint32_t chosen[];
     __shared__ int hist[IDX_SELECT / WARP][256], part[IDX_SELECT / WARP], pick[2];
-    const long long at = pos + blockIdx.x;
+    const long long at = (at_dev ? *at_dev : pos) + blockIdx.x;
     const int n_pool = int((at + 1) / kpool);
     const float* s = score + size_t(blockIdx.x) * score_stride;
     const int lane = threadIdx.x % WARP, wid = threadIdx.x / WARP;
@@ -2116,13 +2116,14 @@ __global__ void gdn_state_reg_kernel(const float* __restrict__ qkv, const float*
 
 // One block a token and value head: the output's norm, its weights and the gate.
 __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict__ z,
-                               const float* __restrict__ o_norm, int dim, float norm_eps) {
+                               const float* __restrict__ o_norm, int dim, float norm_eps, bool sigmoid_gate) {
     __shared__ float part[8];
     const size_t at = size_t(blockIdx.x) * dim + threadIdx.x;
     const float o = out[at];
     const float os = block_sum(o * o, part);
     const float gate = z[at];
-    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * (gate * sigmoid(gate));
+    const float sg = sigmoid(gate);
+    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * (sigmoid_gate ? sg : gate * sg);
 }
 
 inline cudaStream_t cs(void* stream) { return (cudaStream_t) stream; }
@@ -2360,9 +2361,9 @@ void idx_score(const float* q, const float* w, const float* pool, float* score, 
 }
 
 void idx_select(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int kpool,
-                int64_t pos, int rows, void* stream) {
+                int64_t pos, int rows, void* stream, const long long* at) {
     idx_select_kernel<<<rows, IDX_SELECT, 2 * size_t(n_top) * sizeof(uint32_t), cs(stream)>>>(
-        score, score_stride, sel, sel_stride, n_top, kpool, (long long) pos);
+        score, score_stride, sel, sel_stride, n_top, kpool, (long long) pos, at);
 }
 
 void idx_score_batch(void* blas, const float* q, const float* w, const float* pool, float* score, int score_stride,
@@ -2698,7 +2699,7 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
 
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
               const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
-              float* snap, size_t stride, unsigned snaps) {
+              float* snap, size_t stride, unsigned snaps, bool sigmoid_gate) {
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);   // a block's columns: a warp each
@@ -2718,7 +2719,7 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
     default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
                                                                   snap, stride, sn);
     }
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, sigmoid_gate);
 }
 
 }  // namespace strata::poly

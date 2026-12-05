@@ -515,6 +515,7 @@ void BailingMoe3::shift_rows(ptrdiff_t by) {
     Engine::shift_rows(by);
     if (has_loop()) {
         const ptrdiff_t core_stride = (ptrdiff_t) (core_end_ - core_start_) * n_embd_;
+        if (h_prelude_) h_prelude_ += by * n_embd_;
         for (int b = 0; b < 2; ++b) {
             if (raw_stack_[b]) raw_stack_[b] += by * core_stride;
             if (key_stack_[b]) key_stack_[b] += by * core_stride;

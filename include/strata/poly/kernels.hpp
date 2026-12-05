@@ -115,7 +115,7 @@ void idx_score_batch(void* blas, const float* q, const float* w, const float* po
 /// token's list starts sel_stride apart and takes n_top * kpool + kpool - 1 at most.  Every token has n_top
 /// whole pools or more.
 void idx_select(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int kpool,
-                int64_t pos, int rows, void* stream);
+                int64_t pos, int rows, void* stream, const long long* at = nullptr);
 
 /// out = silu(min(gate, limit)) * clamp(up, -limit, limit).
 void swiglu_clamp(const float* gate, const float* up, float* out, int n, float limit, void* stream);
@@ -250,10 +250,11 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
 /// heads' v, dim values each; value head h reads key head h % k_heads.  alpha and beta: n_head a token, as their
 /// projections give them.  dt, a: n_head.  The state decays by exp(softplus(alpha + dt) * a) and takes
 /// sigmoid(beta) of the error.  s: n_head * dim * dim, updated.  z: n_head * dim a token.
-/// out = rms_norm(o) * o_norm * silu(z), n_head * dim values a token.  qkv, alpha and beta are overwritten.
+/// out = rms_norm(o) * o_norm * (sigmoid_gate ? sigmoid(z) : silu(z)), n_head * dim values a token.  qkv, alpha and beta are overwritten.
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
               const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-              float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+              float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+              bool sigmoid_gate = false);
 
 // ---- DeepSeek V4 (deepseek4): one key head that is its value too, a window of raw rows, rows compressed 4 or 128
 // to one, and an indexer that picks among the 4-to-1 rows
@@ -352,5 +353,59 @@ void loop_gate_apply(const float* cur, const float* msg, const float* forget, co
 void bailing_route_grouped(const float* logits, int n_expert, int n_used, int n_groups, int n_group_used, int rows,
                            int gate, const float* bias, bool norm, float w_scale, int32_t* ids, float* w,
                            void* stream);
+
+// ---- Qwen4Exp (qwen4exp / qwen4exp_loop): low-rank 4-stream HC, Engram PLE, QSA sparse indexer ----
+
+/// Grouped RMS norm over `hc` streams of `n_embd` values each: x, y [rows, hc, n_embd], w [hc, n_embd].
+void qwen4_grouped_rms_norm(const float* x, const float* w, float* y, int n_embd, int hc, int rows, float eps,
+                            void* stream);
+/// Scales merged [hc_lr | hc] (or [hc_lr] when inject == nullptr) by 1/hc, applies SiLU to the first `hc_lr`
+/// columns into `lo` [rows, hc_lr], and copies the scaled trailing `hc` columns into `inject` [rows, hc].
+void qwen4_hc_scale_silu_split(const float* src, float* lo, float* inject, int hc_lr, int hc, int rows, void* stream);
+/// Low-rank HC stream collapse: mixed[t, i] = (1/hc) * sum_s xn[t, s, i] * sigmoid(gate[t, s, i]).
+void qwen4_hc_mix(const float* xn, const float* gate, float* mixed, int n_embd, int hc, int rows, void* stream);
+/// Low-rank HC residual scatter (in place on r): r[t, s, i] += (2 * sigmoid(inject[t, s])) * block_out[t, i].
+void qwen4_hc_combine(float* r, const float* block_out, const float* inject, int n_embd, int hc, int rows,
+                      void* stream);
+/// Splits row-major `src` [rows, na + nb] into `a` [rows, na] and `b` [rows, nb].
+void qwen4_split_2(const float* src, float* a, float* b, int na, int nb, int rows, void* stream);
+/// PLE per-stream gated value: s = dot(key[t, s], query[t, s]) / sqrt(n_embd);
+/// g = sigmoid(sgn(s) * sqrt(max(|s|, 1e-6))); gated[t, s, i] = value[t, i] * g.
+void qwen4_ple_gate_value(const float* key, const float* query, const float* value, float* gated, int n_embd, int hc,
+                          int rows, void* stream);
+/// PLE dilated causal depthwise 1D conv + SiLU + residual add into r:
+/// hist = (kern - 1) * dil; state [channels, hist] oldest first; w [channels, kern].
+/// r[t, c] += gated[t, c] + silu(sum_k w[c, k] * padded[t - (kern-1-k)*dil, c]).
+void qwen4_ple_dilated_conv_silu_add(const float* x, float* state, const float* w, const float* gated, float* r,
+                                     int channels, int kern, int dil, int rows, void* stream, float* snap = nullptr,
+                                     size_t stride = 0, unsigned snaps = 0);
+/// Stores raw (un-normed, un-rotated) QSA indexer keys `k_raw` [rows, dim] into ring [ring_rows, dim].
+void qwen4_idx_store_raw(const float* k_raw, float* ring, int ring_rows, int dim, int64_t pos, int rows, void* stream,
+                         const long long* at = nullptr);
+/// For each position in [pos, pos+rows) that completes a pool of `kpool` raw keys:
+/// averages the `kpool` raw keys in `ring`, applies RMSNorm (`k_norm`, `eps`), and NeoX RoPE (`n_rot`,
+/// `theta_scale`) at the pool's first member position `pool_id * kpool`, writing to `pool[pool_id]`.
+void qwen4_idx_pool(const float* ring, int ring_rows, float* pool, const float* k_norm, int dim, int n_rot,
+                    float theta_scale, int kpool, int64_t pos, int rows, float eps, void* stream,
+                    const long long* at = nullptr);
+/// QSA unweighted indexer score: score[t, p] = (1/sqrt(dim)) * sum_h relu(dot(q[t, h], pool[p]))
+/// for complete pools p < (pos + t + 1) / kpool.  With `at`, position is read from device `at` and launch sized for `room`.
+void qwen4_idx_score(const float* q, const float* pool, float* score, int score_stride, int dim, int n_head, int kpool,
+                     int64_t pos, int rows, void* stream, const long long* at = nullptr, int room = 0);
+/// Sparse GQA attention over `sel` row indices (output of idx_select): token t attends the `n_top * kpool +
+/// ((pos + t + 1) % kpool)` rows in sel[t * sel_stride + ..].  kcache/vcache: fp16 [max_ctx, kv_heads, dim].
+/// `tmp` is optional split-KV scratch of at least `qwen4_sparse_work_floats(n_head, dim)` floats for fast decode.
+size_t qwen4_sparse_work_floats(int n_head, int dim);
+void qwen4_attend_sparse(const float* q, const uint16_t* kcache, const uint16_t* vcache, const int32_t* sel,
+                         int sel_stride, int n_top, int kpool, int64_t pos, int rows, float* out, int dim, int n_head,
+                         int kv_heads, float scale, void* stream, float* tmp = nullptr, const long long* at = nullptr);
+/// Computes 4-stream mean of `r` [rows, hc, n_embd], applies weightless RMSNorm (`eps`), and stores into
+/// `dst_stack[tok, core_idx]` where `dst_stack` has layout [rows, n_core, n_embd].
+void qwen4_loop_store_summary(const float* r, float* dst_stack, int n_embd, int hc, int n_core, int core_idx, int rows,
+                              float eps, void* stream);
+/// Concatenates broadcast `e_norm` [rows, n_embd] and per-stream `h_norm` [rows, hc, n_embd] into
+/// `out` [rows, hc, 2 * n_embd] for Qwen4Exp MTP eh_proj.
+void qwen4_mtp_concat(const float* e_norm, const float* h_norm, float* out, int n_embd, int hc, int rows,
+                      void* stream);
 
 }  // namespace strata::poly
