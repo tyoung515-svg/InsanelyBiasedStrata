@@ -315,6 +315,19 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   0.0001 to 0.0051 (max 0.157), top-1 agreement 96.9% to 100% (`runs/backport-20261210/results/quality-B12-staged-tiles.json`;
   KLD is estimated from the top-1024 lists). No isolated speed number yet. The BELL hunks of the same Rusty functions
   are not part of this entry (Step D).
+- **I16, CCD-local CPU expert workers, `STRATA_CPU_CCD_LOCAL` (opt-in, Windows only)** (`cpu_experts.cpp`; Rusty `1de3584`,
+  adapted: Rusty's version sits on `9440a8f`/`96d17ef` (fused CPU tiles, spin-yield, tickets), which are not ported, so the
+  `g_spin_yield` branches and the fused-tile code in `cpu_experts()` are left out). With the variable set to 1, 2 or 3,
+  and a CPU whose Windows CPU Sets show two or more groups of at least four logical processors that share a last-level
+  cache (a Ryzen 9 9950X: two CCDs of 16 threads), the CPU-expert `Workers` pool runs on the second CCD and the process
+  and the calling thread on the first (`SetProcessDefaultCpuSets`, `SetThreadSelectedCpuSets`, looked up at run time from
+  kernel32). 1: the calling thread takes no task and runs the card's part (`meanwhile`) while the workers compute; 2: the
+  same placement with the calling thread also taking tasks; 3: every other worker on the first CCD. The last pool to go
+  gives the process its cores back. Unset or 0, or no such CPU, or any non-Windows build: nothing changes (the only
+  difference is `Workers::run` doing a batch on the calling thread when it has no workers, which gives the same values).
+  Which thread computes a row does not change its value, so class E0 toggle: frozen identity (tokens, top-probs, cached
+  experts, acceptance counts) was checked off and on. Rusty measured +2.40% to +12.36% decode at 6 and 8 GB VRAM caps and
+  -6.76% to -8.53% at 16 GB (`runs/phase4.4/Phase4.4-Summary-StopPoint.md`), hence opt-in; not measured on IBS yet.
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
