@@ -302,6 +302,19 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   before. Class E1: it changes which way a window takes in live runs (frozen runs never reach it, so frozen
   identity says nothing about it). Rusty's BELL check `!bell_on(t)` on `timed` is left for Step D. Rusty has no isolated
   speed number for the gate; the IBS measurement is in the sprint report.
+- **I15, staged tile classes, `STRATA_POLY_STAGED_TILES` (default OFF here)** (`engine.cpp`, `engine.hpp`; the staged-class
+  part of Rusty `d95a0f6`: `staged_tile_bounds()`, `staged_tile_class()`, `kMaxStagedClasses`, `sb_row`, the round layout
+  and per-class launches in `moe_rows()`, `round_row_`). The experts of a staging round used to go through one MMQ
+  launch whose tiles are as wide as the widest expert's; with the toggle on they go in one launch per row-count class
+  (the value is the ascending class bounds, `16,32,64` being Rusty's default), as the cached experts already do. Rusty
+  turns it on by default; this tree leaves it off (unset, empty or `0`), and sizes the extra rows of the layer table in
+  `alloc()` only when it is on, so with it off the allocation and the launches are what they were. It changes the order
+  the MMQ stream-k kernel sums in, so the result is not bit-identical with it on (Rusty: same class as staging-width
+  dependence). Class E2 toggle: off is E0 (frozen 9/9 against the previous step, acceptance counts included), on is
+  quality-gated. IBS measurement, Qwen4 UD-IQ4_NL, frozen, 256 tokens, teacher-forced on the toggle-off text: KLD mean
+  0.0001 to 0.0051 (max 0.157), top-1 agreement 96.9% to 100% (`runs/backport-20261210/results/quality-B12-staged-tiles.json`;
+  KLD is estimated from the top-1024 lists). No isolated speed number yet. The BELL hunks of the same Rusty functions
+  are not part of this entry (Step D).
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
