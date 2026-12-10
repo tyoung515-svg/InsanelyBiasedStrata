@@ -1066,8 +1066,11 @@ void usage() {
                  "                         stays as it was loaded)\n"
                  "  --prompt-batch N       prompt tokens read at a time (default 1024); about 1.4 MiB of VRAM each\n"
                  "  --stage-mib N          VRAM the experts outside the cache pass through in a prompt batch (default\n"
-                 "                         2048, or what a layer's experts take when that is less); with less, more\n"
-                 "                         of them are copied after the layer has routed\n"
+                 "                         0 = auto: 128 MiB narrow when VMM can widen for multi-batch reads, else\n"
+                 "                         2048 MiB)\n"
+                 "  --stage-read-mib N     VRAM the staging buffer temporarily widens to during multi-batch prompt\n"
+                 "                         reads, borrowing from the expert cache and returning it afterwards\n"
+                 "                         (default -1 = auto: 2048 MiB when --stage-mib is 0, else 0 = off)\n"
                  "  --stage-ahead N        from N tokens, a batch copies those experts before it routes (default 1024,\n"
                  "                         0 = never)\n"
                  "  --stage-rows N         from N tokens a call copies the experts outside the cache to the card\n"
@@ -1196,6 +1199,7 @@ int main(int argc, char** argv) {
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
+        else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
         else if (a == "--stage-rows") o.stage_rows = std::atoi(val());
         else if (a == "--stage-overlap") o.stage_overlap = std::atoi(val()) != 0;

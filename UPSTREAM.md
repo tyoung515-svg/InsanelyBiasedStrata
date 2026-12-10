@@ -173,6 +173,21 @@ Step A (baseline infrastructure and correctness fixes):
   Changes which tied cold experts a live run evicts; frozen runs are unaffected. Unmeasured here beyond the frozen
   identity check. Rusty's `STRATA_POLY_CACHE_TRACE` (`32a04ea`) is not ported: it exists to compare against the Rust engine.
 
+Step B (shared engine work that does not depend on Turbo, E0 items):
+
+- **I2, Phase 1 expert staging** (`src/poly/engine.cpp`, `engine.hpp`, `runtime.hpp`, `main.cpp`; Rusty `555c631`, staging
+  hunks only, plus the freeze guard of `d95a0f6`). The expert staging buffer (the VRAM the experts outside the cache pass
+  through) is a VMM mapping that is 128 MiB wide while decoding, so the expert cache keeps the rest, and widens to 2048 MiB
+  for a multi-batch prompt read by lending VRAM from the cache (`widen_stage` / `narrow_stage` / `end_read`; the cache gets it
+  back at the next decode call). `--stage-mib 0` (the new default) means auto, `--stage-read-mib N` sets the widened size
+  (-1 auto, 0 off). `kChunkBytes` goes from 512 to 64 MiB (one pinned upload chunk). `widen_stage` does nothing while
+  `STRATA_FREEZE_EXPERTS` holds the placement fixed. Falls back to the narrow buffer when the map fails (WDDM
+  fragmentation). Not ported here: the draft-model precedence, `draft_w` removal, `expert_swaps` and `recent_` hunks of
+  the same commit (I4, step B8) and the thread default (I3, B2). Measurement: Rusty has none in isolation (it is part of
+  its 16k prefill 3,543 vs 1,190 tokens/s over old IBS); PolyStrata's `--stage-read-mib 0` costs 4k prefill 2,740 to
+  1,753-1,778. Unmeasured on IBS yet. Checked here as token-identical against the Step A binary on the frozen Qwen4 runs,
+  which only shows the narrow-buffer path (the guard keeps frozen runs off the widening path).
+
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
 Added 2026-10-24 to run DeepSeek-V4.1-Flash-1017 (ISTA-DASLab's GSQ-RCO GGUF sets) on the A6000 VM. Neither engine of

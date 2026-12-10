@@ -401,6 +401,7 @@ Engine::~Engine() {
     for (Seq& q : seqs_)
         for (Kv& k : q.kv) vmm_free(k);
     vmm_free(arena_);
+    vmm_free(stage_map_);
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -1484,6 +1485,53 @@ int Engine::grow_cache(size_t bytes) {
     return (int) taken.size();
 }
 
+void Engine::widen_stage() {
+    // Frozen experts mean a fixed placement (STRATA_FREEZE_EXPERTS): borrowing cache VRAM for the wide buffer would
+    // move it, so stay narrow.
+    if (freeze_experts_ || stage_lent_ || stage_wide_ <= stage_narrow_ || !stage_map_.base) return;
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
+    ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
+    const size_t want = up_to(stage_wide_ + 256 + kTail, grain_) - stage_map_.mapped;
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    const size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+    if (exp_ && free_b < want + quarter) {
+        const size_t had = arena_.mapped;
+        shrink_cache(want + quarter - free_b);
+        held_is_budget();
+        stage_cut_ += had - arena_.mapped;
+    }
+    stage_lent_ = true;   // narrow_stage() gives back what was cut even if the map below fails
+    try {
+        vmm_map(stage_map_, stage_wide_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
+    } catch (const std::runtime_error&) {
+        narrow_stage();
+        return;
+    }
+    stage_bytes_ = stage_wide_;
+    staged_il_ = -1;
+}
+
+void Engine::narrow_stage() {
+    if (!stage_lent_ && stage_cut_ == 0) return;
+    if (stage_lent_) {
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
+        ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
+        vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
+        stage_bytes_ = stage_narrow_;
+        staged_il_ = -1;
+        stage_lent_ = false;
+    }
+    if (exp_ && stage_cut_ > 0) grow_cache(stage_cut_);
+    stage_cut_ = 0;
+}
+
+void Engine::end_read() {
+    OnCard here(device_, split_);
+    if (stage_lent_ || stage_cut_ > 0) narrow_stage();
+    if (next_) next_->end_read();
+}
+
 // What a layer copies to the staging buffer ahead of its routing: the experts outside the cache, the most used
 // first, as many as the buffer holds.  Worked out when the layer runs: the cache changes (follow()).
 void Engine::plan_ahead(Layer& L, int il) {
@@ -1651,7 +1699,8 @@ void Engine::load(const Options& o) {
     if (opt_.max_context < 16) throw std::runtime_error("the context must be at least 16 tokens");
     if (opt_.prompt_batch < 1 || opt_.prompt_batch > 4096)
         throw std::runtime_error("a prompt batch is 1 to 4096 tokens");
-    if (opt_.stage_mib < 1) throw std::runtime_error("the staging buffer must be at least 1 MiB");
+    if (opt_.stage_mib < 0) throw std::runtime_error("the staging buffer cannot be negative");
+    if (opt_.stage_read_mib < -1) throw std::runtime_error("--stage-read-mib cannot be less than -1");
     if (opt_.stage_ahead < 0) throw std::runtime_error("the batch size to stage ahead from cannot be negative");
     if (opt_.stage_rows < 1 || opt_.stage_rows > kStageRows)
         throw std::runtime_error("--stage-rows takes 1 to " + std::to_string(kStageRows));
@@ -1979,12 +2028,32 @@ void Engine::alloc() {
         std::iota(ramp.begin(), ramp.begin() + (ptrdiff_t) rr, 0);
         ck(cudaMemcpy(iota_, ramp.data(), (rr + 128) * sizeof(int32_t), cudaMemcpyHostToDevice), "scratch");
 
-        // One layer's experts pass through it at a time, so it never holds more than a layer has.  A model of
-        // small experts has a few hundred MiB a layer, and the rest of the default would be VRAM that the
-        // expert cache of a small card does without.
-        stage_bytes_ = std::max(std::min((size_t) opt_.stage_mib << 20, (size_t) n_expert_ * one_expert), one_expert);
+        // One layer's experts pass through it at a time, so it never holds more than a layer has.
+        // Where VMM can widen it for multi-batch read(), keep it narrow (128 MiB) during decode so the expert cache
+        // gets the rest, and temporarily borrow VRAM from the expert cache during multi-batch prompt reads.
+        const bool widens = vmm_ && !split_;
+#ifdef STRATA_VMM_RELEASE_WITH_ADDRESSES
+        const bool lend = false;
+#else
+        const bool lend = widens;
+#endif
+        const int stage_mib = opt_.stage_mib > 0 ? opt_.stage_mib : (lend ? 128 : 2048);
+        const int read_mib = opt_.stage_read_mib >= 0 ? opt_.stage_read_mib
+                                                      : (opt_.stage_mib > 0 || !lend ? 0 : 2048);
+        stage_bytes_ = std::max(std::min((size_t) stage_mib << 20, (size_t) n_expert_ * one_expert), one_expert);
         chunk_bytes_ = std::max(kChunkBytes, one_expert);
-        stage_ = (uint8_t*) dmalloc(stage_bytes_ + 256 + kTail, "the expert staging buffer");
+        stage_narrow_ = stage_wide_ = stage_bytes_;
+        if (widens && read_mib > 0) {
+            stage_wide_ = std::max(stage_bytes_,
+                                   std::min((size_t) read_mib << 20, (size_t) n_expert_ * one_expert));
+        }
+        if (widens && stage_wide_ > stage_narrow_) {
+            vmm_reserve(stage_map_, stage_wide_ + 256 + kTail);
+            vmm_map(stage_map_, stage_narrow_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
+            stage_ = (uint8_t*) stage_map_.base;
+        } else {
+            stage_ = (uint8_t*) dmalloc(stage_bytes_ + 256 + kTail, "the expert staging buffer");
+        }
         for (int b = 0; b < 2; ++b) h_stage_[b] = (uint8_t*) hmalloc(chunk_bytes_, "pinned memory");
         for (void** e : {&ev_stage_[0], &ev_stage_[1], &ev_ahead_, &ev_free_}) {
             cudaEvent_t ev = nullptr;
@@ -2036,6 +2105,7 @@ void Engine::save_profile() const {
 
 void Engine::reset() {
     OnCard here(device_, split_);
+    end_read();
     ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = 0;
     ahead_pos_ = -1;
@@ -3095,6 +3165,7 @@ void Engine::run(const int32_t* tokens, int n) {
 void Engine::step(const int* seqs, const int32_t* tokens, int n) {
     if (n < 1 || n > std::min(rows_, sequences())) throw std::logic_error("step takes 1 to sequences() tokens");
     OnCard here(device_, split_);
+    end_read();
     const int home = bound_;
     const auto use = [&](int s) { hold(s); };
     std::vector<int64_t> at((size_t) n);
@@ -3282,6 +3353,7 @@ void Engine::hand_on(int64_t pos, int n, float* h) {
 
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     OnCard here(device_, split_);
+    if (n < kStageRows) end_read();
     run(tokens, n);
     if (next_) {
         hand_on(pos_, n, pass_rows(n));
@@ -3411,9 +3483,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         behind.wait();
         return true;
     }
+    widen_stage();
     turn = share_to(hi_);
-    if (pos_ + n > opt_.max_context)
+    if (pos_ + n > opt_.max_context) {
+        end_read();
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+    }
 
     ck(cudaStreamSynchronize(cs(st_)), "read");
     if (n_swap_ > 0) follow(0);
@@ -3474,6 +3549,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 shared_ahead_ = false;
                 r_ = r0;
                 pos_ = pos0;
+                end_read();
                 return false;
             }
             for (int c = 0; c < n_calls; ++c) {
@@ -3526,6 +3602,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         shared_ahead_ = false;
         r_ = r0;
         pos_ = pos0;
+        end_read();
         throw;
     }
     shared_ahead_ = false;
@@ -3561,6 +3638,7 @@ unsigned Engine::snap_tokens(int t) const {
 void Engine::window(const int32_t* tokens, int t) {
     if (t < 1 || t > opt_.window) throw std::logic_error("a window takes 1 to max_window() tokens");
     OnCard here(device_, split_);
+    end_read();
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
     const bool timed = t > 1 && !all_cached();
     const bool recorded = std::exchange(recorded_, false);

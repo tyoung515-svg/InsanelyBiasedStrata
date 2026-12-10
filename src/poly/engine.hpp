@@ -54,9 +54,11 @@ struct Options {
     // A prompt batch.  More tokens a call and a larger staging buffer read a prompt faster, and both take VRAM
     // that the expert cache, and so decoding, does without.
     int prompt_batch = 1024;      ///< prompt tokens one eval() takes; the scratch is about 1.4 MiB of VRAM a token
-    int stage_mib = 2048;         ///< the buffer the experts that are not cached pass through: by default about
-                                  ///< what a layer of Q2_K experts leaves out of the cache, and never more than
-                                  ///< a layer's experts take
+    int stage_mib = 0;            ///< the buffer the experts that are not cached pass through (0: auto: 128 MiB narrow
+                                  ///< when VMM can widen for multi-batch read(), else 2048 MiB; never more than a
+                                  ///< layer's experts take)
+    int stage_read_mib = -1;      ///< VRAM the staging buffer widens to during multi-batch read() (-1: auto: 2048 MiB
+                                  ///< when VMM can lend and stage_mib == 0, else 0; 0: off)
     int stage_ahead = 1024;       ///< from this many tokens, a call routes to most of a layer's experts, and the
                                   ///< ones that are not cached start their copy before the layer has routed; in a
                                   ///< read of several calls and this many tokens every call does; 0: never.  Under
@@ -543,6 +545,9 @@ protected:
     void vmm_free(Mapped& m);
     void shrink_cache(size_t bytes);
     int grow_cache(size_t bytes);
+    void widen_stage();
+    void narrow_stage();
+    void end_read();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram();
     size_t trim_card_kv(int64_t end);
@@ -721,6 +726,9 @@ protected:
     void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
     std::vector<void*> h_slots_;                  ///< what d_slots_ holds
     uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
+    Mapped stage_map_;                            ///< VMM backing for stage_ when read() can widen it
+    size_t stage_narrow_ = 0, stage_wide_ = 0, stage_cut_ = 0;
+    bool stage_lent_ = false;                     ///< the expert cache has lent the staging buffer VRAM (widen_stage())
     uint8_t* h_stage_[2] = {};                    ///< pinned; filled in turn
     void* ev_stage_[2] = {};                      ///< marks the upload out of each
     void* up_ = nullptr;                          ///< the stream of the uploads that start before the routing
