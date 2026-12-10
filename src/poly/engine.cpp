@@ -1946,9 +1946,16 @@ void Engine::alloc() {
     if (mmq_) {
         const size_t rr = n * n_used_,
                      tab = (3 * rr + 3 * (size_t) n_expert_ + 3 + kClasses * ((size_t) n_expert_ + 1)) * sizeof(int32_t);
-        mq_ = dmalloc(Mmq::q8_bytes((int64_t) rr, n_embd_), "scratch");
-        mq2_ = dmalloc(Mmq::q8_bytes((int64_t) rr, n_ff_exp_), "scratch");
-        mqx_ = dmalloc(Mmq::q8_bytes(rows_, q_max), "scratch");
+        const size_t mq_bytes = Mmq::q8_bytes((int64_t) rr, n_embd_), mq2_bytes = Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
+                     mqx_bytes = Mmq::q8_bytes(rows_, q_max);
+        mq_ = dmalloc(mq_bytes, "scratch");
+        mq2_ = dmalloc(mq2_bytes, "scratch");
+        mqx_ = dmalloc(mqx_bytes, "scratch");
+        // dmalloc does not zero, and the MMQ kernels can read these regions past the rows a batch wrote (the
+        // sanitizer reported it): start from zeros so those reads never depend on what the allocator handed out.
+        if (mq_bytes) zero_vram(mq_, mq_bytes);
+        if (mq2_bytes) zero_vram(mq2_, mq2_bytes);
+        if (mqx_bytes) zero_vram(mqx_, mqx_bytes);
         d_ids_ = (int32_t*) dmalloc(rr * sizeof(int32_t), "scratch");
         d_wts_ = (float*) dmalloc(rr * sizeof(float), "scratch");
         h_ids_ = (int32_t*) hmalloc(rr * sizeof(int32_t), "pinned memory");
