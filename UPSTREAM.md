@@ -145,6 +145,33 @@ One test-only hunk since (2026-10-19, correctness checks of DeepSeek V4 Flash an
 list is over Linux's 128 KiB single-argument limit. `tools/qwen35/q36_llama_dump.cpp` (upstream's llama.cpp-side parity
 program, not part of the build) takes the same `@FILE` for `--tokens` and `--force`. Nothing on the serve path changes.
 
+### Back-port from InsanelyBiasedRusty_Strata (branch `backport/rusty-4.4`, 2026-12-10)
+
+The C++ engine work of Rusty (the Rust-engine fork; its `main` @ `88f262a`) is brought back here in steps; the C ABI,
+DLL and Rust parts are not ported. Rusty's own commit ids are given because the two trees were identical at Rusty's
+`464c810` and IBS `3604824`. Each entry: file, reason, measurement.
+
+Step A (baseline infrastructure and correctness fixes):
+
+- **I1, `--version`, the startup line, `--vram-cap-mib` / `STRATA_VRAM_CAP_MIB`** (`src/poly/main.cpp`, `engine.cpp`,
+  `engine.hpp`; Rusty `dea4479`, `a9a4519`). `--version` prints `strata-poly version=...`. After load, stderr gets
+  `strata-poly: startup cached_experts= total_experts= vram_free_mib=`. `cap_vram_info()` limits the card's total and free
+  VRAM figures to a cap, so the expert split does not move with what else is on the card; the token-identity checks need
+  that. The cap applies where the engine reads the card's free VRAM for sizing (`vram_free_mib`, `fill_expert_cache`,
+  `mind_card_vram`, the layer-split check). The `--vram-cap-mib` flag exists only here: Rusty reaches the option through
+  its `apply_option_kv` (I14). Rusty's `engine=cpp` banner is not ported. No speed effect (unmeasured; no hot path).
+- **F1, `iota_` padded by 128 ints** (`engine.cpp`; Rusty `42bcb39`). `mmq.cuh` loads full tiles (up to 128 ids) from the
+  ids buffer unconditionally; without the padding the load reads past the allocation. Sanitizer errors 896 to 0 together
+  with F2 in Rusty's `runs/phase4.4/M-sanitizers.md`; unmeasured here (no sanitizer run).
+- **F2, zeroed `mq_`/`mq2_`/`mqx_` MMQ scratch** (`engine.cpp` `alloc()`; Rusty `ba5f955`, adapted: IBS has no
+  `take_prompt()` yet, so only the allocation half). `dmalloc` does not zero and the MMQ kernels read the regions past the
+  last row written. Unmeasured here.
+- **F10, total order in `Engine::shrink_cache`** (`engine.cpp`; Rusty `82a7f58`, C++ half). The two sorts used a priority
+  comparator with no tie-break, so which of hundreds of tied cold slots was evicted came from `std::sort`'s unspecified tie
+  order (it differs between MSVC STL, libstdc++ and libc++). A final `(il, e)` tie-break makes it identical everywhere.
+  Changes which tied cold experts a live run evicts; frozen runs are unaffected. Unmeasured here beyond the frozen
+  identity check. Rusty's `STRATA_POLY_CACHE_TRACE` (`32a04ea`) is not ported: it exists to compare against the Rust engine.
+
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
 Added 2026-10-24 to run DeepSeek-V4.1-Flash-1017 (ISTA-DASLab's GSQ-RCO GGUF sets) on the A6000 VM. Neither engine of
