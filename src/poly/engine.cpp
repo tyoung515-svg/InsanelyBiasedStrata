@@ -3845,6 +3845,7 @@ bool apply_option_kv(Options& o, const char* key, const char* val, std::string* 
     if (k == "profile" || k == "expert_profile") { o.profile = val; return true; }
     if (k == "draft_model") { o.draft_model = val; return true; }
     if (k == "layer_split") { o.layer_split = val; return true; }
+    if (k == "draft_vocab_file") { o.draft_vocab_file = val; return true; }
 
     if (k == "max_context") return need_int(o.max_context);
     if (k == "threads") return need_int(o.threads);
@@ -3899,6 +3900,7 @@ bool apply_option_kv(Options& o, const char* key, const char* val, std::string* 
         return true;
     }
     if (k == "draft") return need_bool(o.draft);
+    if (k == "draft_head_q4") return need_bool(o.draft_head_q4);
     if (k == "no_draft") {
         bool b = false;
         if (!need_bool(b)) return false;

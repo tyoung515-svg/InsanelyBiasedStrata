@@ -1077,6 +1077,8 @@ void usage() {
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
+                 "  --draft-head-q4        pack a planar Q4_0 copy of the draft LM head for faster drafting (lossless)\n"
+                 "  --draft-vocab-file F   curated little-endian int32 draft vocabulary token ID list\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
@@ -1186,12 +1188,12 @@ int main(int argc, char** argv) {
         } else if (a == "--serve") {
             want_serve = true;
         } else if (a == "--no-gpu-experts" || a == "--any-node" || a == "--no-graphs" || a == "--kv-whole" ||
-                   a == "--no-draft" || a == "--dump-layers") {
+                   a == "--no-draft" || a == "--draft-head-q4" || a == "--dump-layers") {
             set_opt(a.c_str(), "1");
         } else if (a == "--model" || a == "--max-context" || a == "--threads" || a == "--vram-reserve-mib" ||
                    a == "--vram-cap-mib" || a == "--expert-profile" || a == "--kv" || a == "--window" ||
                    a == "--draft-model" || a == "--expert-swaps" || a == "--tail-skip" || a == "--loop-count" ||
-                   a == "--layer-split" || a == "--batch" || a == "--slots" || a == "--draft-vocab" ||
+                   a == "--layer-split" || a == "--batch" || a == "--slots" || a == "--draft-vocab" || a == "--draft-vocab-file" ||
                    a == "--prompt-batch" || a == "--stage-mib" || a == "--stage-read-mib" || a == "--stage-ahead" ||
                    a == "--stage-rows" || a == "--stage-overlap" || a == "--mmq-tab" || a == "--cpu-share") {
             set_opt(a.c_str(), val());
