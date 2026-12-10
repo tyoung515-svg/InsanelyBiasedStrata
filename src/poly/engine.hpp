@@ -367,6 +367,9 @@ protected:
     virtual void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) = 0;
     /// The scratch of the architecture's own kernels, a fbuf() each.  Called twice: the first time only counts.
     virtual void assign_scratch() = 0;
+    /// True when assign_scratch() sizes per-token buffers from buf_rows_ so decode (<= kStageRows - 1) keeps a
+    /// compact permanent scratch_few_ while prompt-sized scratch_batch_ is lent to the expert cache between prompts.
+    virtual bool scratch_layouts() const { return false; }
     /// The widest input lin() gets, beside the model's width and the FFNs'.
     virtual int widest() const = 0;
     /// The copies of a token's embedding a layer's input starts from.
@@ -547,6 +550,9 @@ protected:
     int grow_cache(size_t bytes);
     void widen_stage();
     void narrow_stage();
+    void use_scratch(bool batch);
+    void take_prompt();
+    void lend_prompt();
     void end_read();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram();
@@ -602,6 +608,7 @@ protected:
     int n_ff_ = 0;            ///< a dense FFN's width, in the architectures that have one
     int n_expert_ = 0, n_used_ = 0, n_ff_exp_ = 0, n_ff_shexp_ = 0, n_moe_ = 0;
     int rows_ = 1;            ///< tokens the scratch is sized for
+    int buf_rows_ = 1;        ///< tokens the active scratch layout is sized for (rows_, or kStageRows - 1 during decode)
     int read_rows_ = 1;       ///< the most tokens read() takes
     // read()'s calls between two layers: r_ holds two calls' rows, and with more calls than that the others'
     // wait in host memory, copied out and in beside the card's work on the call between
@@ -718,6 +725,7 @@ protected:
     float *gu_ = nullptr, *hx_ = nullptr, *dx_ = nullptr;   ///< the rows' gate|up, hidden and down values
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
     void* mqx_ = nullptr;                                   ///< lin()'s tokens quantized for a product
+    size_t mq_bytes_ = 0, mq2_bytes_ = 0, mqx_bytes_ = 0;   ///< their sizes (zeroed again when a lent prompt is taken back)
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
     int32_t* d_ids_ = nullptr;                    ///< a batch's experts and weights when it routes on the card
@@ -729,6 +737,11 @@ protected:
     Mapped stage_map_;                            ///< VMM backing for stage_ when read() can widen it
     size_t stage_narrow_ = 0, stage_wide_ = 0, stage_cut_ = 0;
     bool stage_lent_ = false;                     ///< the expert cache has lent the staging buffer VRAM (widen_stage())
+    Mapped prompt_map_;                           ///< VMM backing for prompt-only buffers lent to expert cache during decode
+    size_t prompt_bytes_ = 0;
+    bool prompt_lends_ = false, prompt_lent_ = false;
+    bool two_scratch_ = false, prompt_scratch_ = false;
+    float *scratch_few_ = nullptr, *scratch_batch_ = nullptr;
     uint8_t* h_stage_[2] = {};                    ///< pinned; filled in turn
     void* ev_stage_[2] = {};                      ///< marks the upload out of each
     void* up_ = nullptr;                          ///< the stream of the uploads that start before the routing

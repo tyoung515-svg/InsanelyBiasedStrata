@@ -200,6 +200,18 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   `n_out2` on `native_mmvq_pair` (a second matrix with its own row count). No existing caller changes, so the poly engine's
   behaviour is the same until the Qwen4 block (Step C) calls them. Rusty's `std::atomic` knob setters from its DLL commits
   (`5619164`) are not ported: they exist for the Rust host. Measurement: none by itself.
+- **I6 + F6 + F9 + F2 (`take_prompt` half), prompt-buffer lending** (`engine.cpp`, `engine.hpp`; Rusty `dda424e`, with the
+  final-state forms from `d95a0f6` and `d0d6d1b`; the `two_scratch_` Qwen4 half waits for Step C). The prompt batch's
+  buffers (the MMQ rows `gu_`/`hx_`/`dx_`, the quantized rows `mq_`/`mq2_`/`mqx_`) now live in one VMM mapping. Decoding
+  hands it to the expert cache (`lend_prompt()`, from `end_read()`: the cache grows by that much) and a prompt batch takes
+  it back (`take_prompt()`, from `run()` for 32 or more tokens and from `read()`; it shrinks the cache if the card lacks the
+  VRAM, and zeroes the MMQ scratch again, the `take_prompt` half of F2). Lending is on for VMM single-card engines where
+  every non-prompt call stays under `kStageRows` and `--stage-rows` is not lowered (F9: the final Rusty condition includes
+  `opt_.stage_rows >= kStageRows`). F6: `shared_scratch()` sizes `ff` with `max(n, kSumRows)` so `moe_card()` with 32 rows
+  cannot overrun `g_` when `buf_rows_` is 31. `scratch_layouts()` is false for every engine until Step C, so there is one
+  scratch layout and no `two_scratch_`. Nothing lends under `STRATA_FREEZE_EXPERTS` or when every expert is cached. Rusty's
+  measurement: none alone (part of its 16k prefill gain). Unmeasured here; checked as token-identical on frozen runs, which
+  do not take the lending path.
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 

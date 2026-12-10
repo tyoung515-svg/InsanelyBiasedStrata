@@ -458,6 +458,7 @@ Engine::~Engine() {
         for (Kv& k : q.kv) vmm_free(k);
     vmm_free(arena_);
     vmm_free(stage_map_);
+    vmm_free(prompt_map_);
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -1429,6 +1430,8 @@ bool Engine::mind_card_vram() {
     if (!exp_ || reserve_mib_ <= 0) return false;
     // As shrink_cache(): a frozen answer's cache is the one its first token saw.
     if (freeze_experts_) return false;
+    // Do not trigger panic shrink while prompt-only buffers are temporarily mapped for a prompt batch.
+    if (prompt_lends_ && !all_cached() && !prompt_lent_) return false;
     OnCard here(device_, split_);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
@@ -1582,9 +1585,57 @@ void Engine::narrow_stage() {
     stage_cut_ = 0;
 }
 
+void Engine::use_scratch(bool batch) {
+    scratch_ = batch ? scratch_batch_ : scratch_few_;
+    buf_rows_ = batch ? rows_ : kStageRows - 1;
+    scratch_at_ = 0;
+    shared_scratch();
+    assign_scratch();
+    prompt_scratch_ = batch;
+}
+
+// A prompt batch needs the buffers that decoding lent to the expert cache (lend_prompt()): map them again, taking the
+// VRAM from the cache if the card does not have it.  The MMQ scratch is zeroed again, as alloc() zeroed it (the
+// kernels read past the rows a batch wrote).
+void Engine::take_prompt() {
+    if (!prompt_lent_) {
+        if (two_scratch_ && !prompt_scratch_) use_scratch(true);
+        return;
+    }
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "a prompt's buffers");
+    ck(cudaStreamSynchronize(cs(st_)), "a prompt's buffers");
+    const size_t want = up_to(prompt_bytes_, grain_);
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    const size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+    if (exp_ && free_b < want + quarter) {
+        shrink_cache(want + quarter - free_b);
+        held_is_budget();
+    } else {
+        budget_ -= std::min(budget_, want);
+    }
+    vmm_map(prompt_map_, prompt_bytes_, SIZE_MAX, "a prompt's buffers");
+    if (mq_ && mq_bytes_) zero_vram(mq_, mq_bytes_);
+    if (mq2_ && mq2_bytes_) zero_vram(mq2_, mq2_bytes_);
+    if (mqx_ && mqx_bytes_) zero_vram(mqx_, mqx_bytes_);
+    prompt_lent_ = false;
+    if (two_scratch_) use_scratch(true);
+}
+
+void Engine::lend_prompt() {
+    if (two_scratch_ && prompt_scratch_) use_scratch(false);
+    if (prompt_lent_ || !prompt_lends_ || freeze_experts_ || !exp_ || all_cached()) return;
+    ck(cudaStreamSynchronize(cs(st_)), "a prompt's buffers");
+    vmm_unmap(prompt_map_, 0);
+    prompt_lent_ = true;
+    budget_ += up_to(prompt_bytes_, grain_);
+    grow_cache(prompt_bytes_);
+}
+
 void Engine::end_read() {
     OnCard here(device_, split_);
     if (stage_lent_ || stage_cut_ > 0) narrow_stage();
+    if (prompt_lends_) lend_prompt();
     if (next_) next_->end_read();
 }
 
@@ -1947,12 +1998,13 @@ void Engine::load_drafter() {
                   : out_norm_;
 }
 
-// Per-token buffers hold rows_ tokens, row after row.
+// Per-token buffers hold buf_rows_ tokens, row after row.
 void Engine::shared_scratch() {
-    const size_t n = (size_t) rows_, e = n * n_embd_;
-    const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
+    const size_t n = (size_t) buf_rows_, e = n * n_embd_;
+    const size_t ff = std::max(n, (size_t) kSumRows) * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
     // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
-    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ ? 2 : 1) * rows_ * n_embd_);
+    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (buf_rows_ >= kStageRows && read_rows_ > rows_ ? 2 : 1) *
+              n * n_embd_);
     cur_ = fbuf(e);
     xn_ = fbuf(e);
     ao_ = fbuf(e);
@@ -1963,13 +2015,8 @@ void Engine::shared_scratch() {
     d_ = fbuf((size_t) kSumRows * n_embd_);   // the routed experts of a few tokens, until they are added up
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
-    if (rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
-    if (mmq_) {
-        const size_t rr = n * n_used_;
-        gu_ = fbuf(rr * 2 * n_ff_exp_);
-        hx_ = fbuf(rr * n_ff_exp_);
-        dx_ = fbuf(rr * n_embd_);
-    }
+    if (buf_rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
+    else wf_ = nullptr;
 }
 
 // The sequence's state, the caches and every buffer, once the weights are known.
@@ -2039,12 +2086,32 @@ void Engine::alloc() {
     }
     if (tiles) mmq_ = std::make_unique<Mmq>();
 
+    buf_rows_ = rows_;
     shared_scratch();   // the first pass only counts
     assign_scratch();
-    scratch_ = (float*) dmalloc(scratch_at_ * sizeof(float), "scratch");
-    scratch_at_ = 0;
-    shared_scratch();
-    assign_scratch();
+    const size_t batch_floats = scratch_at_;
+    const int most_step = opt_.batch + 1;
+#ifdef STRATA_VMM_RELEASE_WITH_ADDRESSES
+    const bool lends = false;
+#else
+    // The prompt-only buffers can go to the expert cache between prompts where every call that is not a prompt batch
+    // stays off the batch paths: windows and steps under kStageRows, and --stage-rows not lowered.
+    const bool lends = vmm_ && !split_ && opt_.stage_rows >= kStageRows && std::max(opt_.window, most_step) < kStageRows;
+#endif
+    two_scratch_ = scratch_layouts() && mmq_ && rows_ >= kStageRows && lends;
+    if (two_scratch_) {
+        buf_rows_ = kStageRows - 1;
+        scratch_at_ = 0;
+        shared_scratch();
+        assign_scratch();
+        scratch_few_ = (float*) dmalloc(scratch_at_ * sizeof(float), "scratch");
+    } else {
+        buf_rows_ = rows_;
+        scratch_ = (float*) dmalloc(batch_floats * sizeof(float), "scratch");
+        scratch_at_ = 0;
+        shared_scratch();
+        assign_scratch();
+    }
 
     const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
@@ -2062,16 +2129,50 @@ void Engine::alloc() {
     if (mmq_) {
         const size_t rr = n * n_used_,
                      tab = (3 * rr + 3 * (size_t) n_expert_ + 3 + kClasses * ((size_t) n_expert_ + 1)) * sizeof(int32_t);
-        const size_t mq_bytes = Mmq::q8_bytes((int64_t) rr, n_embd_), mq2_bytes = Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
-                     mqx_bytes = Mmq::q8_bytes(rows_, q_max);
-        mq_ = dmalloc(mq_bytes, "scratch");
-        mq2_ = dmalloc(mq2_bytes, "scratch");
-        mqx_ = dmalloc(mqx_bytes, "scratch");
+        // The prompt batch's buffers: one VMM mapping, so that decoding can hand it to the expert cache (lend_prompt())
+        // and a prompt takes it back (take_prompt()).  Otherwise one allocation.
+        prompt_lends_ = lends;
+        const size_t sizes[7] = {
+            rr * 2 * (size_t) n_ff_exp_ * sizeof(float),
+            rr * (size_t) n_ff_exp_ * sizeof(float),
+            rr * (size_t) n_embd_ * sizeof(float),
+            Mmq::q8_bytes((int64_t) rr, n_embd_),
+            Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
+            Mmq::q8_bytes(rows_, q_max),
+            two_scratch_ ? batch_floats * sizeof(float) : 0,
+        };
+        size_t at[7], total = 0;
+        for (int i = 0; i < 7; ++i) {
+            at[i] = total;
+            total += (sizes[i] + 255) / 256 * 256;
+        }
+        uint8_t* pbase = nullptr;
+        if (prompt_lends_) {
+            vmm_reserve(prompt_map_, total);
+            vmm_map(prompt_map_, total, SIZE_MAX, "a prompt's buffers");
+            pbase = (uint8_t*) prompt_map_.base;
+            prompt_bytes_ = total;
+        } else {
+            pbase = (uint8_t*) dmalloc(total, "scratch");
+        }
+        gu_ = (float*) (pbase + at[0]);
+        hx_ = (float*) (pbase + at[1]);
+        dx_ = (float*) (pbase + at[2]);
+        mq_ = pbase + at[3];
+        mq2_ = pbase + at[4];
+        mqx_ = pbase + at[5];
+        mq_bytes_ = sizes[3];
+        mq2_bytes_ = sizes[4];
+        mqx_bytes_ = sizes[5];
         // dmalloc does not zero, and the MMQ kernels can read these regions past the rows a batch wrote (the
         // sanitizer reported it): start from zeros so those reads never depend on what the allocator handed out.
-        if (mq_bytes) zero_vram(mq_, mq_bytes);
-        if (mq2_bytes) zero_vram(mq2_, mq2_bytes);
-        if (mqx_bytes) zero_vram(mqx_, mqx_bytes);
+        if (mq_ && mq_bytes_) zero_vram(mq_, mq_bytes_);
+        if (mq2_ && mq2_bytes_) zero_vram(mq2_, mq2_bytes_);
+        if (mqx_ && mqx_bytes_) zero_vram(mqx_, mqx_bytes_);
+        if (two_scratch_) {
+            scratch_batch_ = (float*) (pbase + at[6]);
+            use_scratch(false);
+        }
         d_ids_ = (int32_t*) dmalloc(rr * sizeof(int32_t), "scratch");
         d_wts_ = (float*) dmalloc(rr * sizeof(float), "scratch");
         h_ids_ = (int32_t*) hmalloc(rr * sizeof(int32_t), "pinned memory");
@@ -2968,6 +3069,7 @@ void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+    if (n >= kStageRows) take_prompt();
     cover(pos_ + n);
 
     // h_r_ and h_cpu_ may still be the source of the previous call's copies
@@ -3539,6 +3641,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         behind.wait();
         return true;
     }
+    take_prompt();
     widen_stage();
     turn = share_to(hi_);
     if (pos_ + n > opt_.max_context) {
