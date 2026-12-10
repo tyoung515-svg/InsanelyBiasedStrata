@@ -706,6 +706,7 @@ void Engine::park_bound() {
     for (size_t il = 0; il < layers_.size(); ++il) q.heads[il] = std::exchange(layers_[il].heads, {});
     q.passes = std::exchange(passes_, {});
     q.tail = std::exchange(tail_, nullptr);
+    q.tail_picks = std::exchange(tail_picks_, nullptr);
 }
 
 // Sequence s's members in place of the ones park_bound() put away, and the architecture's pointers into its
@@ -726,6 +727,7 @@ void Engine::take_bound(int s) {
     for (size_t il = 0; il < layers_.size() && il < q.heads.size(); ++il) layers_[il].heads = std::exchange(q.heads[il], {});
     passes_ = std::exchange(q.passes, {});
     tail_ = std::exchange(q.tail, nullptr);
+    tail_picks_ = std::exchange(q.tail_picks, nullptr);
     bound_ = s;
     again_ = 0;
     alloc_caches();
@@ -2041,6 +2043,8 @@ void Engine::alloc() {
     const size_t logit_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s, step()'s
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
+    d_picks_ = (Likeliest*) dmalloc(logit_rows * sizeof(Likeliest), "scratch");
+    h_picks_ = (Likeliest*) hmalloc(logit_rows * sizeof(Likeliest), "pinned memory");
     alloc_caches();
     cover(1);   // a short conversation's rows, before the expert cache is sized
     // --batch: the other sequences, each with a state and caches of its own (bind())
@@ -3461,6 +3465,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
                            cs(st_)),
            "logits");
         ck(cudaStreamSynchronize(cs(st_)), "step");
+        logits_stale_ = false;
     }
     for (int i = 0; i < n; ++i) {
         use(seqs[i]);
@@ -3509,7 +3514,41 @@ void Engine::hand_on(int64_t pos, int n, float* h) {
     next_->pass_at_ = pos;
 }
 
+void Engine::eval_picks() {
+    Engine* e = this;
+    while (e->next_) e = e->next_.get();
+    e->eval_picks_ = true;
+}
+
+int32_t Engine::picked(int i) const {
+    return next_ ? next_->picked(i) : h_picks_[i].token;
+}
+
+const float* Engine::logits() const {
+    if (next_) return next_->logits();
+    if (logits_stale_) throw std::logic_error("logits(): unavailable after eval_picks(); call picked() instead");
+    return h_logits_;
+}
+
+const float* Engine::logits_of(int i) const {
+    if (next_) return next_->logits_of(i);
+    if (logits_stale_) throw std::logic_error("logits_of(): unavailable after eval_picks(); call picked() instead");
+    return h_wlogits_ + (size_t) i * n_vocab_;
+}
+
+bool Engine::card_picks_enabled() const {
+    static const bool env_picks = [] {
+        const char* v = std::getenv("STRATA_POLY_CARD_PICKS");
+        return !v || !*v || v[0] != '0';
+    }();
+    return env_picks;
+}
+
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
+    const bool picks = !next_ && std::exchange(eval_picks_, false) && want_logits && n == 1 && d_picks_;
+    if (next_ && (!want_logits || n != 1)) {
+        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+    }
     OnCard here(device_, split_);
     if (n < kStageRows) end_read();
     run(tokens, n);
@@ -3532,17 +3571,26 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             if (!want_logits) return;
             lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1);
             finish_logits(logits_, 1);
-            ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
-                               cs(st_)),
-               "logits");
+            if (picks) {
+                likeliest_rows(logits_, n_vocab_, 1, d_picks_, st_);
+                ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
+            } else {
+                ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
+                                   cs(st_)),
+                   "logits");
+            }
         };
         if (replay) {
-            if (!tail_) tail_ = record(tail);
-            ck(cudaGraphLaunch((cudaGraphExec_t) tail_, cs(st_)), "logits graph");
+            void*& tg = picks ? tail_picks_ : tail_;
+            if (!tg) tg = record(tail);
+            ck(cudaGraphLaunch((cudaGraphExec_t) tg, cs(st_)), "logits graph");
         } else {
             tail();
         }
-        if (want_logits) ck(cudaStreamSynchronize(cs(st_)), "eval");
+        if (want_logits) {
+            ck(cudaStreamSynchronize(cs(st_)), "eval");
+            logits_stale_ = picks;
+        }
     }
     // behind the logits: the caller has them while the card does this
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
@@ -3795,7 +3843,11 @@ unsigned Engine::snap_tokens(int t) const {
 // written again when the position gets its real token.  So they leave the state as it was after tokens of the
 // window (snap_, snap_tokens()), and keep() puts back the one after the last token that was right.
 void Engine::window(const int32_t* tokens, int t) {
-    if (t < 1 || t > opt_.window) throw std::logic_error("a window takes 1 to max_window() tokens");
+    const bool picks = !next_ && std::exchange(eval_picks_, false) && d_picks_;
+    if (t < 1 || t > opt_.window) {
+        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+        throw std::logic_error("a window takes 1 to max_window() tokens");
+    }
     OnCard here(device_, split_);
     end_read();
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
@@ -3811,6 +3863,7 @@ void Engine::window(const int32_t* tokens, int t) {
     try {
         run(tokens, t);
     } catch (...) {
+        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
         windowed_ = false;
         snap_bits_ = 0;
         recorded_ = recorded_ || recorded;
@@ -3832,9 +3885,16 @@ void Engine::window(const int32_t* tokens, int t) {
     output_rows(0, t, h);
     lin(output_, h, wlogits_, t);
     finish_logits(wlogits_, t);
-    ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
-       "logits");
+    if (picks) {
+        likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+        ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
+           "logits");
+    } else {
+        ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+           "logits");
+    }
     ck(cudaStreamSynchronize(cs(st_)), "window");
+    logits_stale_ = picks;
     if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));
     recorded_ = recorded_ || recorded;
     win_ = t;

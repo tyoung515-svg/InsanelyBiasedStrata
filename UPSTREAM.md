@@ -212,6 +212,15 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   scratch layout and no `two_scratch_`. Nothing lends under `STRATA_FREEZE_EXPERTS` or when every expert is cached. Rusty's
   measurement: none alone (part of its 16k prefill gain). Unmeasured here; checked as token-identical on frozen runs, which
   do not take the lending path.
+- **I7, GPU argmax for greedy decoding (`eval_picks`)** (`engine.cpp`, `engine.hpp`, `kernels.cu`, `kernels.hpp`, `main.cpp`;
+  Rusty `528dc8c`, with the `STRATA_POLY_CARD_PICKS` switch and the `logits_stale_` guard of its later commits; the halves
+  hunk of `528dc8c` is I8, Step B11, and is not here). For a greedy, unpenalized request with no `--follow` and no
+  `--top-probs`, `eval(n=1)` and `window()` have the card pick each row's likeliest token (`likeliest_rows`, one block of
+  1024 per row, ties to the lowest index as the host argmax does) and copy back 8 bytes a row instead of the vocabulary's
+  logits; `picked(i)` reads it. `logits()` / `logits_of()` throw after such a call until a call copies the logits again.
+  A separate recorded tail graph (`tail_picks_`) serves it. `STRATA_POLY_CARD_PICKS=0` turns it off. Rusty measures +3.9% at
+  4k, unfollowed (149.3 vs 143.7 tokens/s, `docs/paper/QWEN4_RUSTY_STRATA_REPORT.md`). Unmeasured on IBS. The frozen identity
+  check passes `--top-probs`, which turns this path off, so it is also run without `--top-probs` (tokens only).
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 

@@ -210,7 +210,7 @@ public:
     /// Feed n tokens from position pos().  With want_logits, logits() then holds the scores of the token after the
     /// last one.
     void eval(const int32_t* tokens, int n, bool want_logits);
-    const float* logits() const { return next_ ? next_->logits() : h_logits_; }
+    const float* logits() const;
     /// Feed n tokens of a prompt, none of them a picture's row, as eval() without logits would in calls of
     /// max_rows(): the same tokens a call.  With experts outside the cache it is faster than those calls, the
     /// more the more of them n is; under stage_ahead tokens it makes those calls.  The result is the calls' own
@@ -248,7 +248,13 @@ public:
     /// What a kept token computed is what eval() would have computed for it.
     int max_window() const { return opt_.window; }
     void window(const int32_t* tokens, int t);
-    const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
+    /// Greedy decoding without the logits' copy to the host: eval_picks() before the next eval(n=1) or window() makes the
+    /// card pick each row's likeliest token (Likeliest), and picked(i) is row i's.  logits() and logits_of() then throw
+    /// until a call that copies the logits.  Only for a request that needs nothing of the logits but the argmax.
+    void eval_picks();
+    int32_t picked(int i) const;
+    bool card_picks_enabled() const;   ///< STRATA_POLY_CARD_PICKS (on unless set to 0)
+    const float* logits_of(int i) const;
     void keep(int n);
 
     /// Some files carry a block that guesses ahead: one layer that takes a token and the model's output for the
@@ -596,6 +602,7 @@ protected:
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
                                                  ///< every layer's head_key()
     void* tail_ = nullptr;        ///< one token's launches from the last layer to the logits, recorded
+    void* tail_picks_ = nullptr;  ///< one token's launches from the last layer to GPU argmax, recorded
     // A recorded launch cannot be given the position as an argument: it reads it here when it runs.  eval() writes
     // the token's place in the sequence and its rotary position before it replays the layers.
     long long* at_ = nullptr;     ///< on the card: {pos(), turn(pos())}, and the same for a window's later tokens
@@ -662,6 +669,7 @@ protected:
         std::vector<std::vector<void*>> heads;   ///< Layer::heads, by layer
         std::map<std::vector<int>, void*> passes;
         void* tail = nullptr;
+        void* tail_picks = nullptr;
     };
     std::vector<Seq> seqs_;      ///< the bound one's place holds nothing while it is bound
     int bound_ = 0;
@@ -707,6 +715,9 @@ protected:
     int way_backoff_[9] = {};    ///< the way behind waits kWayAgain << this many windows of the size
     bool halves_ = false;        ///< the way of the window under way
     float *wlogits_ = nullptr, *h_wlogits_ = nullptr;   ///< a window's logits, token after token: VRAM and pinned
+    Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr; ///< greedy argmax per row: VRAM and pinned (eval_picks())
+    bool eval_picks_ = false;                           ///< next eval(n=1) or window() writes h_picks_ instead of full logits
+    bool logits_stale_ = false;                         ///< true after picks-only eval()/window() until full logits are copied
     int cached_ = 0;
 
     // device scratch: a layer's input streams, one stream, the normed input, the attention's and the FFN's output
