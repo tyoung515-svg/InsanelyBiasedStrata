@@ -221,6 +221,13 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   A separate recorded tail graph (`tail_picks_`) serves it. `STRATA_POLY_CARD_PICKS=0` turns it off. Rusty measures +3.9% at
   4k, unfollowed (149.3 vs 143.7 tokens/s, `docs/paper/QWEN4_RUSTY_STRATA_REPORT.md`). Unmeasured on IBS. The frozen identity
   check passes `--top-probs`, which turns this path off, so it is also run without `--top-probs` (tokens only).
+- **I9, streaming stage copy (`STRATA_POLY_STREAM_STAGE`)** (`src/poly/stage_copy.hpp` new, `engine.cpp`; Rusty `528dc8c`, the
+  `d95a0f6` form with the switch in one place). The CPU copies of an expert into the pinned staging buffers (the prompt
+  batch's `stage()` and the cache-swap worker's copy) use SSE2 non-temporal stores, 64-byte lines, one `sfence` per
+  copy, so the copy does not push the CPU's own working set out of its caches; x86 only (other targets compile the
+  `memcpy` fallback, which cannot be checked on this PC). On by default; `STRATA_POLY_STREAM_STAGE=0` turns it off.
+  Rusty measures +6.6% to +7.0% on 1k/4k MTP against off (`runs/phase4.3/P4-swap-pipeline.md`). Unmeasured on IBS.
+  `stage_copy.hpp` has no attribution header in Rusty; none was added here.
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 

@@ -2,6 +2,7 @@
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
 #include "cpu_topology.hpp"
+#include "stage_copy.hpp"
 
 #include "bailingmoe3.hpp"
 #include "deepseek4.hpp"
@@ -56,6 +57,17 @@ int tile_class(int rows) {
     int c = 0;
     while (c < kClasses - 1 && rows > kTile[c]) ++c;
     return c;
+}
+
+// STRATA_POLY_STREAM_STAGE (default on where the CPU has streaming stores): the copies of an expert into the pinned
+// staging buffers use non-temporal stores, which leave the CPU's caches alone for the experts it computes.
+bool stream_stage_enabled() {
+    static const bool on = [] {
+        if (!stage_copy_streaming_available()) return false;
+        const char* v = std::getenv("STRATA_POLY_STREAM_STAGE");
+        return !v || !*v || v[0] != '0';
+    }();
+    return on;
 }
 
 void cap_vram_info(int vram_cap_mib, size_t& free_b, size_t& total_b) {
@@ -1670,9 +1682,15 @@ void Engine::follow_loop() {
         lk.unlock();
         const Layer& L = layers_[(size_t) s->il];
         const size_t e = (size_t) s->e, gu = L.gu_bytes;
-        std::memcpy(s->pinned, L.exp_gate + e * L.gu_stride, gu);
-        std::memcpy(s->pinned + gu, L.exp_up + e * L.gu_stride, gu);
-        std::memcpy(s->pinned + 2 * gu, L.exp_down + e * L.d_bytes, L.d_bytes);
+        if (stream_stage_enabled()) {
+            stage_copy_streaming(s->pinned, L.exp_gate + e * L.gu_stride, gu);
+            stage_copy_streaming(s->pinned + gu, L.exp_up + e * L.gu_stride, gu);
+            stage_copy_streaming(s->pinned + 2 * gu, L.exp_down + e * L.d_bytes, L.d_bytes);
+        } else {
+            std::memcpy(s->pinned, L.exp_gate + e * L.gu_stride, gu);
+            std::memcpy(s->pinned + gu, L.exp_up + e * L.gu_stride, gu);
+            std::memcpy(s->pinned + 2 * gu, L.exp_down + e * L.d_bytes, L.d_bytes);
+        }
         cudaError_t err = cudaMemcpyAsync(s->slot, s->pinned, 2 * gu + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
         if (err == cudaSuccess) err = cudaEventRecord(s->done, cs(swap_st_));
         lk.lock();
@@ -2642,11 +2660,16 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         uint8_t* h = h_stage_[stage_turn_];
         const cudaEvent_t left = (cudaEvent_t) ev_stage_[stage_turn_];
         ck(cudaEventSynchronize(left), "expert staging");
+        const bool stream_stage = stream_stage_enabled();
+        const auto put = [stream_stage](void* dst, const void* src, size_t bytes) {
+            if (stream_stage) stage_copy_streaming(dst, src, bytes);
+            else std::memcpy(dst, src, bytes);
+        };
         const auto copy = [&](int i) {
             const size_t j = (size_t) i / 3, e = (size_t) experts[(size_t) j0 + j];
-            if (i % 3 == 0) std::memcpy(h + j * gu2, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-            else if (i % 3 == 1) std::memcpy(h + j * gu2 + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
-            else std::memcpy(h + c * gu2 + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
+            if (i % 3 == 0) put(h + j * gu2, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+            else if (i % 3 == 1) put(h + j * gu2 + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
+            else put(h + c * gu2 + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
         };
         (alone ? *stagers_ : *workers_).run((int) (3 * c), copy);
         ck(cudaMemcpyAsync(stage_ + (size_t) j0 * gu2, h, c * gu2, cudaMemcpyHostToDevice, cs(stream)),
