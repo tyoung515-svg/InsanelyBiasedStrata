@@ -87,6 +87,45 @@ bool parse_int_strict(const char* val, int& out) {
     return true;
 }
 
+bool parse_float_strict(const char* val, float& out) {
+    if (!val || !*val) return false;
+    char* end = nullptr;
+    const float v = std::strtof(val, &end);
+    if (end == val || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+bool parse_bool_strict(const char* val, bool& out) {
+    if (!val || !*val) return false;
+    std::string s;
+    for (const char* p = val; *p; ++p) s.push_back((char) std::tolower((unsigned char) *p));
+    if (s == "1" || s == "true" || s == "yes" || s == "on") {
+        out = true;
+        return true;
+    }
+    if (s == "0" || s == "false" || s == "no" || s == "off") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+bool parse_tristate_int(const char* val, int& out) {
+    int iv = 0;
+    if (parse_int_strict(val, iv)) {
+        if (iv < -1 || iv > 1) return false;
+        out = iv;
+        return true;
+    }
+    bool bv = false;
+    if (parse_bool_strict(val, bv)) {
+        out = bv ? 1 : 0;
+        return true;
+    }
+    return false;
+}
+
 // A container's CPU quota is not in the affinity mask: a 25-CPU pod on a 208-thread host shows 208.
 int usable_cpus(bool* quota_set = nullptr) {
     long long n = (long long) std::thread::hardware_concurrency();
@@ -1682,7 +1721,7 @@ void Engine::follow_loop() {
         lk.unlock();
         const Layer& L = layers_[(size_t) s->il];
         const size_t e = (size_t) s->e, gu = L.gu_bytes;
-        if (stream_stage_enabled()) {
+        if (stream_stage_on()) {
             stage_copy_streaming(s->pinned, L.exp_gate + e * L.gu_stride, gu);
             stage_copy_streaming(s->pinned + gu, L.exp_up + e * L.gu_stride, gu);
             stage_copy_streaming(s->pinned + 2 * gu, L.exp_down + e * L.d_bytes, L.d_bytes);
@@ -1851,7 +1890,7 @@ void Engine::load(const Options& o) {
     // What it costs: an expert the answer keeps using but that arrived after its first token is computed on the
     // CPU instead (the cache holds it, but the split is the first token's).  What it buys: greedy answers that
     // repeat bit for bit, which is what a test, a benchmark of quality or a comparison with another engine needs.
-    freeze_experts_ = freeze_experts_asked_ = std::getenv("STRATA_FREEZE_EXPERTS") != nullptr;
+    freeze_experts_ = freeze_experts_asked_ = opt_.freeze_experts || std::getenv("STRATA_FREEZE_EXPERTS") != nullptr;
     if (opt_.vram_cap_mib < 0) {
         if (const char* v = std::getenv("STRATA_VRAM_CAP_MIB")) {
             int cap = -1;
@@ -2660,7 +2699,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         uint8_t* h = h_stage_[stage_turn_];
         const cudaEvent_t left = (cudaEvent_t) ev_stage_[stage_turn_];
         ck(cudaEventSynchronize(left), "expert staging");
-        const bool stream_stage = stream_stage_enabled();
+        const bool stream_stage = stream_stage_on();
         const auto put = [stream_stage](void* dst, const void* src, size_t bytes) {
             if (stream_stage) stage_copy_streaming(dst, src, bytes);
             else std::memcpy(dst, src, bytes);
@@ -3560,11 +3599,146 @@ const float* Engine::logits_of(int i) const {
 }
 
 bool Engine::card_picks_enabled() const {
+    if (opt_.card_picks >= 0) return opt_.card_picks != 0;
     static const bool env_picks = [] {
         const char* v = std::getenv("STRATA_POLY_CARD_PICKS");
         return !v || !*v || v[0] != '0';
     }();
     return env_picks;
+}
+
+bool Engine::stream_stage_on() const {
+    if (!stage_copy_streaming_available()) return false;
+    if (opt_.stream_stage >= 0) return opt_.stream_stage != 0;
+    return stream_stage_enabled();
+}
+
+bool apply_option_kv(Options& o, const char* key, const char* val, std::string* err) {
+    auto fail = [&](const std::string& msg) -> bool {
+        if (err) *err = msg;
+        return false;
+    };
+    if (!key || !*key) return fail("empty option key");
+    if (!val) return fail(std::string("option ") + key + " requires a value");
+
+    std::string k = key;
+    if (k.rfind("--", 0) == 0) k.erase(0, 2);
+    for (char& c : k) {
+        if (c == '-') c = '_';
+        else c = (char) std::tolower((unsigned char) c);
+    }
+
+    auto need_int = [&](int& dst) -> bool {
+        if (!parse_int_strict(val, dst))
+            return fail(std::string("invalid integer value '") + val + "' for option " + key);
+        return true;
+    };
+    auto need_bool = [&](bool& dst) -> bool {
+        if (!parse_bool_strict(val, dst))
+            return fail(std::string("invalid boolean value '") + val + "' for option " + key);
+        return true;
+    };
+
+    if (k == "model") { o.model = val; return true; }
+    if (k == "profile" || k == "expert_profile") { o.profile = val; return true; }
+    if (k == "draft_model") { o.draft_model = val; return true; }
+    if (k == "layer_split") { o.layer_split = val; return true; }
+
+    if (k == "max_context") return need_int(o.max_context);
+    if (k == "threads") return need_int(o.threads);
+    if (k == "vram_reserve_mib") return need_int(o.vram_reserve_mib);
+    if (k == "prompt_batch") return need_int(o.prompt_batch);
+    if (k == "stage_mib") return need_int(o.stage_mib);
+    if (k == "stage_read_mib") return need_int(o.stage_read_mib);
+    if (k == "stage_ahead") return need_int(o.stage_ahead);
+    if (k == "stage_rows") return need_int(o.stage_rows);
+    if (k == "expert_swaps") return need_int(o.expert_swaps);
+    if (k == "window") return need_int(o.window);
+    if (k == "draft_vocab") return need_int(o.draft_vocab);
+    if (k == "tail_skip") return need_int(o.tail_skip);
+    if (k == "batch" || k == "slots") return need_int(o.batch);
+    if (k == "loop_count") return need_int(o.loop_count);
+
+    if (k == "cpu_share") {
+        if (!parse_float_strict(val, o.cpu_share))
+            return fail(std::string("invalid float value '") + val + "' for option " + key);
+        return true;
+    }
+
+    if (k == "gpu_experts") return need_bool(o.gpu_experts);
+    if (k == "no_gpu_experts") {
+        bool b = false;
+        if (!need_bool(b)) return false;
+        o.gpu_experts = !b;
+        return true;
+    }
+    if (k == "dump" || k == "dump_layers") return need_bool(o.dump);
+    if (k == "stage_overlap") return need_bool(o.stage_overlap);
+    if (k == "mmq_tab") return need_bool(o.mmq_tab);
+    if (k == "stay_near") return need_bool(o.stay_near);
+    if (k == "any_node") {
+        bool b = false;
+        if (!need_bool(b)) return false;
+        o.stay_near = !b;
+        return true;
+    }
+    if (k == "graphs") return need_bool(o.graphs);
+    if (k == "no_graphs") {
+        bool b = false;
+        if (!need_bool(b)) return false;
+        o.graphs = !b;
+        return true;
+    }
+    if (k == "kv_grow") return need_bool(o.kv_grow);
+    if (k == "kv_whole") {
+        bool b = false;
+        if (!need_bool(b)) return false;
+        o.kv_grow = !b;
+        return true;
+    }
+    if (k == "draft") return need_bool(o.draft);
+    if (k == "no_draft") {
+        bool b = false;
+        if (!need_bool(b)) return false;
+        o.draft = !b;
+        return true;
+    }
+    if (k == "freeze_experts") return need_bool(o.freeze_experts);
+
+    if (k == "kv" || k == "kv_format") {
+        std::string fmt;
+        for (const char* p = val; *p; ++p) fmt.push_back((char) std::tolower((unsigned char) *p));
+        if (fmt == "fp16" || fmt == "f16" || fmt == "0") { o.kv_format = KvFmt::kFp16; return true; }
+        if (fmt == "q8_0" || fmt == "q8" || fmt == "1") { o.kv_format = KvFmt::kQ8_0; return true; }
+        if (fmt == "q4_0" || fmt == "q4" || fmt == "2") { o.kv_format = KvFmt::kQ4_0; return true; }
+        if (fmt == "iq4_nl" || fmt == "iq4nl" || fmt == "3") { o.kv_format = KvFmt::kIQ4_NL; return true; }
+        return fail(std::string("unknown kv format '") + val + "' (use fp16, q8_0, q4_0, or iq4_nl)");
+    }
+
+    if (k == "card_picks") {
+        if (!parse_tristate_int(val, o.card_picks))
+            return fail(std::string("invalid card_picks value '") + val + "' (use -1, 0, or 1)");
+        return true;
+    }
+    if (k == "halves") {
+        if (!parse_tristate_int(val, o.halves))
+            return fail(std::string("invalid halves value '") + val + "' (use -1, 0, or 1)");
+        return true;
+    }
+    if (k == "stream_stage") {
+        if (!parse_tristate_int(val, o.stream_stage))
+            return fail(std::string("invalid stream_stage value '") + val + "' (use -1, 0, or 1)");
+        return true;
+    }
+    if (k == "vram_cap_mib") {
+        int cap = 0;
+        if (!need_int(cap) || cap < -1)
+            return fail(std::string("invalid vram_cap_mib value '") + val + "' (must be >= -1)");
+        o.vram_cap_mib = cap;
+        return true;
+    }
+
+    return fail(std::string("unknown option: ") + key);
 }
 
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {

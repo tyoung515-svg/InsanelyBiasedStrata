@@ -228,6 +228,16 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   `memcpy` fallback, which cannot be checked on this PC). On by default; `STRATA_POLY_STREAM_STAGE=0` turns it off.
   Rusty measures +6.6% to +7.0% on 1k/4k MTP against off (`runs/phase4.3/P4-swap-pipeline.md`). Unmeasured on IBS.
   `stage_copy.hpp` has no attribution header in Rusty; none was added here.
+- **I14, `apply_option_kv` and per-instance options** (`engine.cpp`, `engine.hpp`, `main.cpp`; Rusty `a9a4519`, the
+  host-side parts, with the later `card_picks` / `halves` / `stream_stage` / `freeze_experts` keys). Every engine option
+  now goes through one `apply_option_kv(Options&, key, value, &err)` (a flag's name, dashes or underscores), which checks
+  the value strictly: a flag whose value is not a number, an unknown `--kv` format or a bad boolean stops with exit
+  code 2 and a message, where the old `atoi` read garbage as 0. `Options` gains `freeze_experts`, `card_picks`, `halves`
+  and `stream_stage`, so the greedy-picks and streaming-copy switches and `STRATA_FREEZE_EXPERTS` can be set per engine
+  instance, not only by process-wide environment (env remains the fallback). `halves` is parsed and kept, but the halves
+  gate that reads it arrives with I8 (step B11). `--vram-cap-mib` (an IBS-only flag, step A) goes through the same
+  parser. Rusty's `draft_head_q4` / `draft_vocab_file` keys wait for the Qwen4 block (Step C). No speed effect; checked as
+  token-identical and by running every flag in the usage text through both parsers.
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
