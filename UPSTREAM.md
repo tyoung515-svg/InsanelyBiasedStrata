@@ -258,6 +258,17 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   default stays 64). Class E1 (placement only). Rusty's report cites the MTP front-pin at 16k unfollowed MTP decode 132.0 -> 145.8
   tok/s on its own build (`docs/paper/QWEN4_RUSTY_STRATA_REPORT.md`); the other parts have no isolated measurement.
   Unmeasured on IBS in isolation; see the sprint report for the frozen identity and unfrozen speed checks.
+- **I10 + F7, draft-layer priority in `shrink_cache` and parallel pinned `grow_cache`** (`engine.cpp`; Rusty `d95a0f6` and
+  `d0d6d1b`). `shrink_cache` ranks a layer that is fully cached and GPU-routable (`keep_full`, which includes the MTP
+  layer) above every other slot, and counts a draft-layer expert as used at least once (the draft block's `moe_card()` /
+  `draft_step_pick()` never bump `use_`), so a tail cut evicts cold main-layer slots first. `grow_cache` gives the same
+  floor to the draft layer and uploads the new slots the way the prompt staging does: worker threads fill the two pinned
+  chunk buffers (streaming copies when `STRATA_POLY_STREAM_STAGE` is on), one async copy per slot, falling back to the old
+  one-by-one `h2d` when the pinned buffers or workers are missing. F7: `grow_cache` ends with `cudaStreamSynchronize(st_)`,
+  because a later `follow()` upload on `swap_st_` could otherwise land before the freshly grown slots (Rusty's
+  `runs/verify-phase4.1-20261208.md` finding A: silent wrong weights). Class E1: it changes which experts a cut keeps and
+  only when a cache is resized, so a frozen run (which never resizes) is unaffected. Rusty cuts the time to the first token
+  after a prompt refill (boundary review item 3); not measured in isolation there or here.
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 

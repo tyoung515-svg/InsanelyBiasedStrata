@@ -917,23 +917,28 @@ void Engine::shrink_cache(size_t bytes) {
     ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
     const size_t ne = (size_t) n_expert_, end = cut > kTail ? cut - kTail : 0;   // kTail stays past the last slot
     struct Held {
+        bool keep_full;
         float recent;
         int64_t prior;
         int il, e;
     };
-    const auto held = [&](int il, int e) {
+    const auto held = [&](int il, int e, bool kf) {
         const size_t i = (size_t) il * ne + (size_t) e;
-        return Held{recent_.empty() ? 0.f : recent_[i], (prior_.empty() ? 0 : prior_[i]) + use_[i], il, e};
+        int64_t p = (prior_.empty() ? 0 : prior_[i]) + use_[i];
+        // Draft-block experts use moe_card() / draft_step_pick() without bumping use_, so keep them above unused cold slots.
+        if (draft_ && il == n_layer_ && p < 1) p = 1;
+        return Held{kf, recent_.empty() ? 0.f : recent_[i], p, il, e};
     };
-    // Priority only: "a is worth more than b".  Equal priority is not "more", so a cold tail slot never trades
-    // places with an equally cold one below the cut (that would be a copy for nothing).
+    // Priority only: "a is worth more than b".  Equal priority is not "more", so a cold slot in the tail never
+    // trades places with an equally cold one below the cut (that would be a copy for nothing).
     const auto more = [](const Held& a, const Held& b) {
+        if (a.keep_full != b.keep_full) return a.keep_full;
         return a.recent != b.recent ? a.recent > b.recent : a.prior > b.prior;
     };
     // The order the two sorts below use: `more`, then (il, e), lower first.  After a long prompt hundreds of cold
-    // slots tie on (recent, prior); which of them is evicted has no meaning, but it must not depend on how a sort
-    // happens to arrange equal elements (std::sort's tie order is unspecified and differs between MSVC STL,
-    // libstdc++ and libc++).  Making the order total makes the result the same in every STL.
+    // slots tie on (keep_full, recent, prior); which of them is evicted has no meaning, but it must not depend on
+    // how a sort happens to arrange equal elements (std::sort's tie order is unspecified and differs between
+    // MSVC STL, libstdc++ and libc++).  Making the order total makes the result the same in every STL.
     const auto before = [&](const Held& a, const Held& b) {
         if (more(a, b)) return true;
         if (more(b, a)) return false;
@@ -944,11 +949,13 @@ void Engine::shrink_cache(size_t bytes) {
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0) continue;
+        const bool kf = L.moe && L.card != 0 && !L.slot.empty() &&
+                        std::all_of(L.slot.begin(), L.slot.end(), [](const uint8_t* p) { return p != nullptr; });
         for (int e = 0; e < n_expert_; ++e) {
             const uint8_t* s = L.slot[(size_t) e];
             if (!s) continue;
-            if ((size_t) (s - exp_) + L.slot_bytes > end) past.push_back(held(il, e));
-            else low[(size_t) L.trade].push_back(held(il, e));
+            if ((size_t) (s - exp_) + L.slot_bytes > end) past.push_back(held(il, e, kf));
+            else low[(size_t) L.trade].push_back(held(il, e, kf));
         }
     }
     std::sort(past.begin(), past.end(), before);
@@ -1574,7 +1581,8 @@ int Engine::grow_cache(size_t bytes) {
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * n_expert_ + e;
             if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
-            const double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
+            double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
+            if (draft_ && il == n_layer_ && used < 1.0) used = 1.0;
             cands.push_back({il, e, false, used / (double) L.slot_bytes});
         }
     }
@@ -1604,16 +1612,71 @@ int Engine::grow_cache(size_t bytes) {
     }
     std::sort(taken.begin(), taken.end(),
               [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
-    for (const Cand& c : taken) {
-        Layer& L = layers_[(size_t) c.il];
-        uint8_t* s = exp_ + exp_at_;
-        exp_at_ += L.slot_bytes;
-        const size_t e = (size_t) c.e;
-        h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-        h2d(s + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
-        h2d(s + 2 * L.gu_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
-        L.slot[e] = s;
-        ++cached_;
+    if (h_stage_[0] && h_stage_[1] && ev_stage_[0] && ev_stage_[1] && workers_ && chunk_bytes_ >= slot_max_) {
+        const bool stream_stage = stream_stage_on();
+        const auto put = [stream_stage](void* dst, const void* src, size_t bytes) {
+            if (stream_stage) stage_copy_streaming(dst, src, bytes);
+            else std::memcpy(dst, src, bytes);
+        };
+        size_t ti = 0;
+        while (ti < taken.size()) {
+            size_t batch_bytes = 0, tj = ti;
+            while (tj < taken.size()) {
+                const Layer& L = layers_[(size_t) taken[tj].il];
+                const size_t eb = 2 * L.gu_bytes + L.d_bytes;
+                if (tj > ti && batch_bytes + eb > chunk_bytes_) break;
+                batch_bytes += eb;
+                ++tj;
+            }
+            const size_t cnt = tj - ti;
+            stage_turn_ ^= 1;
+            uint8_t* h = h_stage_[stage_turn_];
+            const cudaEvent_t left = (cudaEvent_t) ev_stage_[stage_turn_];
+            ck(cudaEventSynchronize(left), "the expert cache");
+            std::vector<size_t> off(cnt);
+            size_t cur_off = 0;
+            for (size_t k = 0; k < cnt; ++k) {
+                off[k] = cur_off;
+                const Layer& L = layers_[(size_t) taken[ti + k].il];
+                cur_off += 2 * L.gu_bytes + L.d_bytes;
+            }
+            workers_->run((int) (3 * cnt), [&](int idx) {
+                const size_t k = (size_t) idx / 3;
+                const Cand& c = taken[ti + k];
+                const Layer& L = layers_[(size_t) c.il];
+                const size_t e = (size_t) c.e;
+                uint8_t* dst = h + off[k];
+                if (idx % 3 == 0) put(dst, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                else if (idx % 3 == 1) put(dst + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
+                else put(dst + 2 * L.gu_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
+            });
+            for (size_t k = 0; k < cnt; ++k) {
+                const Cand& c = taken[ti + k];
+                Layer& L = layers_[(size_t) c.il];
+                uint8_t* s = exp_ + exp_at_;
+                exp_at_ += L.slot_bytes;
+                const size_t eb = 2 * L.gu_bytes + L.d_bytes;
+                ck(cudaMemcpyAsync(s, h + off[k], eb, cudaMemcpyHostToDevice, cs(st_)), "the expert cache");
+                L.slot[(size_t) c.e] = s;
+                ++cached_;
+            }
+            ck(cudaEventRecord(left, cs(st_)), "the expert cache");
+            ti = tj;
+        }
+        // Order freshly grown expert slots ahead of any subsequent swap_st_ upload from follow().
+        ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
+    } else {
+        for (const Cand& c : taken) {
+            Layer& L = layers_[(size_t) c.il];
+            uint8_t* s = exp_ + exp_at_;
+            exp_at_ += L.slot_bytes;
+            const size_t e = (size_t) c.e;
+            h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+            h2d(s + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
+            h2d(s + 2 * L.gu_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
+            L.slot[e] = s;
+            ++cached_;
+        }
     }
     staged_il_ = -1;
     held_is_budget();
