@@ -161,11 +161,12 @@ Step A (baseline infrastructure and correctness fixes):
   `mind_card_vram`, the layer-split check). The `--vram-cap-mib` flag exists only here: Rusty reaches the option through
   its `apply_option_kv` (I14). Rusty's `engine=cpp` banner is not ported. No speed effect (unmeasured; no hot path).
 - **F1, `iota_` padded by 128 ints** (`engine.cpp`; Rusty `42bcb39`). `mmq.cuh` loads full tiles (up to 128 ids) from the
-  ids buffer unconditionally; without the padding the load reads past the allocation. Sanitizer errors 896 to 0 together
-  with F2 in Rusty's `runs/phase4.4/M-sanitizers.md`; unmeasured here (no sanitizer run).
+  ids buffer unconditionally; without the padding the load reads past the allocation. Rusty's sanitizer report
+  (`runs/phase4.4/M-sanitizers.md`) goes from 896 to 0 and from 100+ to 0 errors across F1 and F2; unmeasured here (no
+  sanitizer run). On IBS the change is checked only as token-identical to the pre-change build (frozen, Qwen4).
 - **F2, zeroed `mq_`/`mq2_`/`mqx_` MMQ scratch** (`engine.cpp` `alloc()`; Rusty `ba5f955`, adapted: IBS has no
   `take_prompt()` yet, so only the allocation half). `dmalloc` does not zero and the MMQ kernels read the regions past the
-  last row written. Unmeasured here.
+  last row written. Unmeasured here beyond the same token-identity check.
 - **F10, total order in `Engine::shrink_cache`** (`engine.cpp`; Rusty `82a7f58`, C++ half). The two sorts used a priority
   comparator with no tie-break, so which of hundreds of tied cold slots was evicted came from `std::sort`'s unspecified tie
   order (it differs between MSVC STL, libstdc++ and libc++). A final `(il, e)` tie-break makes it identical everywhere.
