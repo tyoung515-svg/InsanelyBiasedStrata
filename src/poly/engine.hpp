@@ -99,8 +99,7 @@ struct Options {
     int loop_count = 0;           ///< looped architectures (bailingmoe3_loop): override loop.count (0 = use file's)
     bool freeze_experts = false;  ///< per-instance STRATA_FREEZE_EXPERTS override (true forces freeze)
     int card_picks = -1;          ///< -1: env STRATA_POLY_CARD_PICKS fallback; 0/1: per-instance override
-    int halves = -1;              ///< -1: env STRATA_POLY_HALVES fallback; 0/1: per-instance override (read by the
-                                  ///< halves gate, back-port step B11; accepted and kept, with no effect, until then)
+    int halves = -1;              ///< -1: env STRATA_POLY_HALVES fallback; 0/1: per-instance override
     int stream_stage = -1;        ///< -1: env STRATA_POLY_STREAM_STAGE fallback; 0/1: per-instance override
     int vram_cap_mib = -1;        ///< -1: env STRATA_VRAM_CAP_MIB / uncapped; >=0: cap card VRAM budget in MiB
 };
@@ -729,6 +728,8 @@ protected:
     int way_calls_[9] = {};      ///< windows of each size since the way behind had one
     int way_backoff_[9] = {};    ///< the way behind waits kWayAgain << this many windows of the size
     bool halves_ = false;        ///< the way of the window under way
+    double win_miss_ema_ = -1.0; ///< EMA of CPU-miss fraction across windows (gates halves_ adaptively)
+    bool halves_gated_ = false;  ///< hysteresis latch: true when low CPU-miss fraction suppresses halves_
     float *wlogits_ = nullptr, *h_wlogits_ = nullptr;   ///< a window's logits, token after token: VRAM and pinned
     Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr; ///< greedy argmax per row: VRAM and pinned (eval_picks())
     bool eval_picks_ = false;                           ///< next eval(n=1) or window() writes h_picks_ instead of full logits

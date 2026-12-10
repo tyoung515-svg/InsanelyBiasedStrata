@@ -290,6 +290,18 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   with `--stage-mib 128`, and not with its 2048 MiB default, which hid them). `iota_` is now `rr + roundup(n, 128) + 128`
   ints (`n` = most rows one expert can have); memcheck of the same run: 0 errors. No effect on results (the extra ids are
   never written to), no measurable cost (about 5 KiB).
+- **I8, adaptive halves gate** (`engine.cpp` `window()`, `engine.hpp`; Rusty `3f498bd` for the `STRATA_POLY_HALVES` hook,
+  `528dc8c` for the residency gate, `d0d6d1b` for the hysteresis). A window with experts on the CPU used to time the
+  two ways (whole, or in two halves one behind the other) and pick the faster. Now `STRATA_POLY_HALVES=0|1` (or the
+  per-instance `halves` option, which wins over the env) forces a way and stops the timing. Otherwise a gate watches
+  the share of a window's experts that ran on the CPU (`win_miss_ema_`, EMA 0.75/0.25 per window, counted from
+  `stats_.gpu_experts` / `cpu_experts`): it starts gated off when at least half the routed experts are cached (EMA
+  0.10, else 0.50), turns the gate on below 0.20 and off above 0.30, and while it is on the window goes through the
+  layers whole, with no way timing, because halves break the contiguous full-VRAM CUDA graph and double the attention,
+  GDN, HC and router bandwidth for little CPU overlap. Frozen runs (`STRATA_FREEZE_EXPERTS`) never take this path, as
+  before. Class E1: it changes which way a window takes in live runs (frozen runs never reach it, so frozen
+  identity says nothing about it). Rusty's BELL check `!bell_on(t)` on `timed` is left for Step D. Rusty has no isolated
+  speed number for the gate; the IBS measurement is in the sprint report.
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 

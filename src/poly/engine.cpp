@@ -4149,11 +4149,43 @@ void Engine::window(const int32_t* tokens, int t) {
     OnCard here(device_, split_);
     end_read();
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
-    const bool timed = t > 1 && !all_cached();
+    bool timed = t > 1 && !all_cached();
     const bool recorded = std::exchange(recorded_, false);
     // Under a freeze the way is the measured times', not the request's: a frozen answer's sums are the ones its
     // first token's way gives, whichever way that was.
-    if (timed && !freeze_experts_) halves_ = pick_way(t);
+    if (timed && !freeze_experts_) {
+        static const int env_halves = [] {
+            const char* v = std::getenv("STRATA_POLY_HALVES");
+            if (!v || !*v) return -1;
+            return v[0] == '0' ? 0 : 1;
+        }();
+        const int force_halves = opt_.halves >= 0 ? opt_.halves : env_halves;
+        if (force_halves >= 0) {
+            halves_ = force_halves != 0;
+            timed = false;
+        } else {
+            if (win_miss_ema_ < 0.0) {
+                const int64_t total_ex = std::max<int64_t>(1, (int64_t) n_moe_ * (int64_t) n_expert_);
+                // Power-law routing means >= 50% resident yields ~10% runtime miss rate; start gated and let
+                // live d_cpu/(d_gpu+d_cpu) observations adapt upward automatically if misses ever rise.
+                halves_gated_ = (cached_ * 2 >= total_ex);
+                win_miss_ema_ = halves_gated_ ? 0.10 : 0.50;
+            }
+            // Adaptive miss-rate gate with hysteresis (< 0.20 gates off, > 0.30 re-enables pick_way()):
+            // when CPU-expert miss fraction is low, halves_ breaks contiguous full-VRAM CUDA graph fusion
+            // and doubles attention/GDN/HC/router bandwidth for minimal CPU overlap.
+            if (win_miss_ema_ < 0.20) halves_gated_ = true;
+            else if (win_miss_ema_ > 0.30) halves_gated_ = false;
+            if (halves_gated_) {
+                halves_ = false;
+                timed = false;
+            } else {
+                halves_ = pick_way(t);
+            }
+        }
+    }
+    const int64_t win_gpu0 = stats_.gpu_experts;
+    const int64_t win_cpu0 = stats_.cpu_experts;
     const Clock::time_point t0 = Clock::now();
     windowed_ = true;
     snap_bits_ = snap_tokens(t);
@@ -4169,6 +4201,11 @@ void Engine::window(const int32_t* tokens, int t) {
     }
     windowed_ = false;
     snap_bits_ = 0;
+    if (win_miss_ema_ >= 0.0) {
+        const int64_t dg = stats_.gpu_experts - win_gpu0;
+        const int64_t dc = stats_.cpu_experts - win_cpu0;
+        if (dg + dc > 0) win_miss_ema_ = 0.75 * win_miss_ema_ + 0.25 * ((double) dc / (double) (dg + dc));
+    }
     std::copy(tokens, tokens + t, win_tok_);
     if (next_) {   // a card's way is timed by its own layers
         hand_on(pos_, t, pass_rows(t));
