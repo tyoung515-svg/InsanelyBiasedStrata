@@ -36,7 +36,9 @@ protected:
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
     bool draft_step_pick(int32_t token, int i) override;
+    void draft_step_run(int32_t token, int i);
     bool has_ple() const override { return ple_n_heads_ > 0; }
+    bool ple_layer_major() const override { return turbo_; }
     void on_run_tokens(const int32_t* tokens, int64_t pos, int n) override;
     void on_read_layer_call(int il, const int32_t* tokens, int64_t pos, int n) override;
     void on_reset() override;
@@ -130,6 +132,15 @@ private:
     bool defer_moe_combine(const Layer& L, int n) const;
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
+    /// Two matrices on the same input: Engine::lin_pair() with Turbo, two lin() calls without.
+    void pair_(const Dev& a, const Dev& b, const float* x, float* ya, float* yb, int n, const void* xq = nullptr) {
+        if (turbo_) {
+            lin_pair(a, b, x, ya, yb, n, xq);
+        } else {
+            lin(a, x, ya, n, xq);
+            lin(b, x, yb, n, xq);
+        }
+    }
     void setup_draft_head_q4();
     void run_ple(Block& B, int n);
     void run_gdn(Block& B, int slot, int n);
@@ -144,6 +155,7 @@ private:
     void gather_ple_row(int64_t row_idx, float* dst) const;
 
     bool looped_ = false;
+    bool turbo_ = true;   ///< STRATA_QWEN4_TURBO=0 selects the pre-Turbo forward path
     int prev_b6_ = 0;
     std::vector<Block> blocks_;
 

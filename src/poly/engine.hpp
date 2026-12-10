@@ -482,6 +482,8 @@ protected:
     virtual void load_head() {}
     /// Architectures with per-layer token embeddings (e.g. qwen4exp Engram PLE) receive each call's tokens before layers run.
     virtual bool has_ple() const { return false; }
+    /// False: a read() with per-layer token embeddings runs every call whole (eval()) instead of layer by layer.
+    virtual bool ple_layer_major() const { return true; }
     virtual void on_run_tokens(const int32_t* tokens, int64_t pos, int n) { (void) tokens, (void) pos, (void) n; }
     virtual void on_read_layer_call(int il, const int32_t* tokens, int64_t pos, int n) {
         (void) il, (void) tokens, (void) pos, (void) n;
