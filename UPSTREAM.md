@@ -269,6 +269,18 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   `runs/verify-phase4.1-20261208.md` finding A: silent wrong weights). Class E1: it changes which experts a cut keeps and
   only when a cache is resized, so a frozen run (which never resizes) is unaffected. Rusty cuts the time to the first token
   after a prompt refill (boundary review item 3); not measured in isolation there or here.
+- **I5 + F3, speculation Gate and pinned frozen draft timing** (`src/poly/guesses.hpp`, `main.cpp`, `engine.hpp`; Rusty
+  `dda424e` for the Gate, `b796b33` and `b3f2410` for F3). Gate: the block is asked for the first 24 rounds (was 16),
+  switches off after 2 rounds without it (was 4), keeps asking while it is within 10% of paying (hysteresis: `pays`
+  stays true down to 0.90 of the rate without), and re-probes every 4 rounds when it does not pay (was 8) and every 32
+  when it does (was 24; 96 when it pays by more than 5%, was 10%). A round's verify time no longer includes the time the
+  block took to guess, so asking is not counted twice, and a round that recorded launches restores the block's
+  previous cost estimate. F3: under `STRATA_FREEZE_EXPERTS` (or the per-instance option) the Gate sees fixed times, 10 + 2 x
+  (window - 1) ms for a round and 0.5 ms for a guess, so a frozen run's windows, and with them its draft acceptance counts,
+  no longer depend on how fast the machine is; the serve VRAM resize puts the freeze back through an RAII guard even when
+  the resize throws. Class E1: the Gate changes the default draft count for every architecture that drafts (MTP, DFlash,
+  lookup), and the GPU-cached window rows differ from `eval(n=1)` near ties. Rusty reports no isolated speed number for the
+  Gate; the IBS measurement is in the sprint report. `poly_guesses_test` was run.
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
