@@ -187,6 +187,19 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   its 16k prefill 3,543 vs 1,190 tokens/s over old IBS); PolyStrata's `--stage-read-mib 0` costs 4k prefill 2,740 to
   1,753-1,778. Unmeasured on IBS yet. Checked here as token-identical against the Step A binary on the frozen Qwen4 runs,
   which only shows the narrow-buffer path (the guard keeps frozen runs off the widening path).
+- **I3, default CPU thread count from the topology** (`src/poly/cpu_topology.hpp` new, `engine.cpp`, `main.cpp` usage text;
+  Rusty `555c631`). With no `--threads`, Windows uses about 70% of the logical CPUs, with a cap on hybrid CPUs (it reads
+  `GetLogicalProcessorInformationEx`); Linux uses about 70% of the usable CPUs (cgroup quota respected) or, with several NUMA
+  nodes and `stay_near`, 70% of the one node's CPUs. Before, the default was every usable CPU. `cpu_topology.hpp` has no
+  attribution header in Rusty either (Rusty's paper credits PolyStrata's `4918713` for the idea); none was added here.
+  Measurement (Rusty): `--threads 22` on this 16C/32T desktop gives 4k decode 124 vs 114 tokens/s
+  (`runs/audit-20261208/review.md`). Unmeasured on IBS. The Linux branch cannot be built or run on the PC; it is only read.
+- **I13, additive native MMVQ kernels** (`src/kernels/cuda/native_mmvq.cu`, `include/strata/kernels/native_mmvq.hpp`;
+  Rusty `3f498bd`, these two files only). `native_mmvq_many` / `native_mmvq_mixed` / `native_mmvq_mixed_rows` (1-8 matrices of
+  one width in one launch, one column each or 2-8 columns, each row's block the same arithmetic as the existing kernel), and
+  `n_out2` on `native_mmvq_pair` (a second matrix with its own row count). No existing caller changes, so the poly engine's
+  behaviour is the same until the Qwen4 block (Step C) calls them. Rusty's `std::atomic` knob setters from its DLL commits
+  (`5619164`) are not ported: they exist for the Rust host. Measurement: none by itself.
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
