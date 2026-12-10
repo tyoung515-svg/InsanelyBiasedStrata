@@ -2157,7 +2157,8 @@ void Engine::alloc() {
 #else
     // The prompt-only buffers can go to the expert cache between prompts where every call that is not a prompt batch
     // stays off the batch paths: windows and steps under kStageRows, and --stage-rows not lowered.
-    const bool lends = vmm_ && !split_ && opt_.stage_rows >= kStageRows && std::max(opt_.window, most_step) < kStageRows;
+    const bool lends = vmm_ && !split_ && opt_.stage_rows >= kStageRows && std::max(opt_.window, most_step) < kStageRows &&
+                       lends_prompt_buffers();
 #endif
     two_scratch_ = scratch_layouts() && mmq_ && rows_ >= kStageRows && lends;
     if (two_scratch_) {

@@ -47,6 +47,7 @@ protected:
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void alloc_caches() override;
     void assign_scratch() override;
+    bool lends_prompt_buffers() const override { return false; }   // its draft rows (m * hc_ of them) use mqx_; see Engine
     int widest() const override;
     int streams() const override;
     void layer_head(Layer& L, int il, int n) override;

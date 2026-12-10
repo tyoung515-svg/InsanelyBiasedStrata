@@ -228,6 +228,12 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   `memcpy` fallback, which cannot be checked on this PC). On by default; `STRATA_POLY_STREAM_STAGE=0` turns it off.
   Rusty measures +6.6% to +7.0% on 1k/4k MTP against off (`runs/phase4.3/P4-swap-pipeline.md`). Unmeasured on IBS.
   `stage_copy.hpp` has no attribution header in Rusty; none was added here.
+- **I6 deviation, Qwen4 does not lend yet** (`engine.hpp`, `engine.cpp`, `qwen4exp.hpp`; found by running
+  `poly_draft_race_test`, which hit an out-of-bounds write in the draft block's `lin()`). Rusty's `dda424e` lends the
+  prompt buffers to the expert cache between prompts on every engine, and keeps Qwen4 safe with its `two_scratch_`
+  layout (decode rows and the draft block's `m * hc_` rows use a separate compact scratch). The two-scratch half is
+  Step C, so here `Engine::lends_prompt_buffers()` is false for `Qwen4Exp` and its prompt buffers stay mapped. Every
+  other engine lends as in Rusty. Remove the override when `two_scratch_` is ported.
 - **I14, `apply_option_kv` and per-instance options** (`engine.cpp`, `engine.hpp`, `main.cpp`; Rusty `a9a4519`, the
   host-side parts, with the later `card_picks` / `halves` / `stream_stage` / `freeze_experts` keys). Every engine option
   now goes through one `apply_option_kv(Options&, key, value, &err)` (a flag's name, dashes or underscores), which checks

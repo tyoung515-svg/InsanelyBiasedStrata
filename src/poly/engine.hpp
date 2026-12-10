@@ -386,6 +386,10 @@ protected:
     /// True when assign_scratch() sizes per-token buffers from buf_rows_ so decode (<= kStageRows - 1) keeps a
     /// compact permanent scratch_few_ while prompt-sized scratch_batch_ is lent to the expert cache between prompts.
     virtual bool scratch_layouts() const { return false; }
+    /// False when an engine's decode or draft calls reach the prompt-sized MMQ buffers (gu_/hx_/dx_, mq_/mq2_/mqx_),
+    /// so they cannot be lent to the expert cache between prompts.  Rusty's two_scratch_ layout lifts this for Qwen4;
+    /// until that is ported (Step C) Qwen4Exp keeps them mapped.
+    virtual bool lends_prompt_buffers() const { return true; }
     /// The widest input lin() gets, beside the model's width and the FFNs'.
     virtual int widest() const = 0;
     /// The copies of a token's embedding a layer's input starts from.
