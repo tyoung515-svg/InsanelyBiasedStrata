@@ -19,6 +19,9 @@ namespace strata::poly {
 void gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream);
 void gemv_bf16(const uint16_t* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows,
                void* stream);
+/// Two F32 (type 0) or BF16 (type 1) matrices on the same input x in one launch (exact gemv_f32/gemv_bf16 bits).
+void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* y1, float* y2, int n_in, int n_out1,
+               int n_out2, int rows, void* stream);
 /// The same for the many rows of a prompt batch, as a cuBLAS product on the stream of `blas` (blas_create), one
 /// for each group of rows_per_x outputs.  It sums in another order than gemv_f32, so a row does not come out
 /// to the last bit as it does there.  Throws std::runtime_error.
@@ -125,6 +128,8 @@ void idx_select(const float* score, int score_stride, int32_t* sel, int sel_stri
 void swiglu_clamp(const float* gate, const float* up, float* out, int n, float limit, void* stream);
 /// swiglu_clamp for rows that each hold n gate values and then n up values; out has n values a row.
 void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float limit, void* stream);
+/// Fused swiglu_clamp_rows + Q8_1 quantization directly into q8 (n % 32 == 0).
+void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream);
 /// out = gelu(gate) * up, with the tanh form of GELU that ggml's CUDA backend computes.
 void geglu(const float* gate, const float* up, float* out, int n, void* stream);
 /// geglu for rows that each hold n gate values and then n up values; out has n values a row.

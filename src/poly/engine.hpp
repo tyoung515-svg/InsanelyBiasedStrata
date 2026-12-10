@@ -362,6 +362,12 @@ protected:
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
     virtual void draft_step(int32_t token, int i);
+    /// Optional combined draft_step + argmax/prob pick into h_guess_ (allows capturing likeliest inside the draft graph
+    /// and remapping curated draft vocab IDs). Returns false to fall back to draft_step() + likeliest().
+    virtual bool draft_step_pick(int32_t token, int i) {
+        (void) token; (void) i;
+        return false;
+    }
     /// Optional fast path for parallel block drafters (e.g. DFlash) that compute and cache all guesses on i == 0.
     virtual bool draft_cached(int32_t token, int i, int32_t* out_tok, float* out_prob) {
         (void) token; (void) i; (void) out_tok; (void) out_prob;
@@ -388,10 +394,6 @@ protected:
     /// True when assign_scratch() sizes per-token buffers from buf_rows_ so decode (<= kStageRows - 1) keeps a
     /// compact permanent scratch_few_ while prompt-sized scratch_batch_ is lent to the expert cache between prompts.
     virtual bool scratch_layouts() const { return false; }
-    /// False when an engine's decode or draft calls reach the prompt-sized MMQ buffers (gu_/hx_/dx_, mq_/mq2_/mqx_),
-    /// so they cannot be lent to the expert cache between prompts.  Rusty's two_scratch_ layout lifts this for Qwen4;
-    /// until that is ported (Step C) Qwen4Exp keeps them mapped.
-    virtual bool lends_prompt_buffers() const { return true; }
     /// The widest input lin() gets, beside the model's width and the FFNs'.
     virtual int widest() const = 0;
     /// The copies of a token's embedding a layer's input starts from.
@@ -414,6 +416,8 @@ protected:
     }
     /// The shared expert, into fo_.  It runs on the GPU while the host routes.
     virtual void moe_shared(const Layer& L, int il, int n) = 0;
+    /// True when the architecture fuses moe_sum() into layer_tail() (e.g. q4_moe_combine_gr_write on moe_card() path).
+    virtual bool moe_sum_later(const Layer& L, int n) const { (void) L; (void) n; return false; }
     /// The scores of a layer's router for n tokens, into rl_.  The engine's own: the router's matrix times the
     /// experts' input (xn_).
     virtual void router_scores(const Layer& L, int n);
@@ -479,6 +483,9 @@ protected:
     /// Architectures with per-layer token embeddings (e.g. qwen4exp Engram PLE) receive each call's tokens before layers run.
     virtual bool has_ple() const { return false; }
     virtual void on_run_tokens(const int32_t* tokens, int64_t pos, int n) { (void) tokens, (void) pos, (void) n; }
+    virtual void on_read_layer_call(int il, const int32_t* tokens, int64_t pos, int n) {
+        (void) il, (void) tokens, (void) pos, (void) n;
+    }
     virtual void on_reset() {}
     virtual void on_copy_seq(int from, int to) { (void) from, (void) to; }
 
@@ -509,7 +516,11 @@ protected:
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
-    void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
+    void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0,
+             bool reuse_mqx = false);
+    /// Two matrices on the same input x in one launch where supported (F32/BF16 gemv_pair, Q8_0 native_mmvq_pair).
+    void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq = nullptr);
+    bool lin_fits_mmq(const Dev& w, int n) const;
     void fill_expert_cache();
     void start_swaps();
     void plan_ahead(Layer& L, int il);
@@ -646,6 +657,8 @@ protected:
     void* ev_out_[2] = {};    ///< marks the card done with a call in each half
     float rms_eps_ = 0;
     bool gelu_ = false;       ///< the routed experts' activation: GELU of the gate, else SiLU within the layer's limits
+    bool swiglu_q8_ = false;  ///< moe_card() fuses swiglu_clamp_rows + Q8_1 quantization directly into q8_
+    bool in_card_moe_ = false;///< true only during Engine::run() / draft_step() when moe_card() is active for this layer
     std::vector<float> clamp_exp_, clamp_shexp_;   ///< a layer's SwiGLU limits: the routed experts', the shared one's
 
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block

@@ -16,7 +16,8 @@ namespace strata::poly {
 
 class Qwen4Exp final : public Engine {
 public:
-    explicit Qwen4Exp(bool looped) : looped_(looped) {}
+    explicit Qwen4Exp(bool looped);
+    ~Qwen4Exp() override;
 
     bool sees() const override { return true; }
     size_t card_row_bytes() const override;
@@ -34,8 +35,10 @@ protected:
     size_t draft_hidden_floats() const override { return static_cast<size_t>(hc_dim_); }
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
+    bool draft_step_pick(int32_t token, int i) override;
     bool has_ple() const override { return ple_n_heads_ > 0; }
     void on_run_tokens(const int32_t* tokens, int64_t pos, int n) override;
+    void on_read_layer_call(int il, const int32_t* tokens, int64_t pos, int n) override;
     void on_reset() override;
     void on_copy_seq(int from, int to) override;
 
@@ -47,7 +50,7 @@ protected:
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void alloc_caches() override;
     void assign_scratch() override;
-    bool lends_prompt_buffers() const override { return false; }   // its draft rows (m * hc_ of them) use mqx_; see Engine
+    bool scratch_layouts() const override { return true; }
     int widest() const override;
     int streams() const override;
     void layer_head(Layer& L, int il, int n) override;
@@ -57,6 +60,8 @@ protected:
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
+    void router_scores(const Layer& L, int n) override;
+    bool moe_sum_later(const Layer& L, int n) const override;
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return false; }
     int64_t turn(int64_t row) const override;
@@ -119,10 +124,17 @@ private:
     };
 
     void hc_mix(const float* r, const Dev& w_norm, const Dev& w_down_inj, const Dev& w_down, const Dev& w_up,
-                const Dev& w_inj, float* mixed_out, float* inj_out, int n);
+                const Dev& w_inj, float* mixed_out, float* inj_out, int n,
+                void* mixed_xq = nullptr, float* r_write = nullptr, const float* prev_bo = nullptr,
+                const float* prev_inj = nullptr);
+    bool defer_moe_combine(const Layer& L, int n) const;
+    bool fuse_sh_gate(const Layer& L, int il, int n) const;
+    bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
+    void setup_draft_head_q4();
     void run_ple(Block& B, int n);
     void run_gdn(Block& B, int slot, int n);
-    void qsa_store(Block& B, int slot, int64_t pos, int n);
+    void qsa_store(Block& B, int slot, int64_t pos, int n, bool kv_proj_done = false, bool idx_k_done = false,
+                   bool wq_mqx_ready = false);
     void run_qsa(Block& B, int slot, int64_t pos, int n);
     void turn_of(int64_t row, int32_t* thw) const;
     const int32_t* turns(int64_t pos, int n, int64_t* first);
@@ -132,6 +144,7 @@ private:
     void gather_ple_row(int64_t row_idx, float* dst) const;
 
     bool looped_ = false;
+    int prev_b6_ = 0;
     std::vector<Block> blocks_;
 
     // Final hyper-connection head mixer (replaces output_norm.weight)
@@ -184,6 +197,15 @@ private:
     // Device scratch (HC)
     float *hc_xn_ = nullptr, *hc_lo_inj_ = nullptr, *hc_lo_ = nullptr, *hc_gate_ = nullptr;
     float *inj_attn_ = nullptr, *inj_ffn_ = nullptr;
+    void *hc_xq_ = nullptr, *hc_lo_xq_ = nullptr, *attn_q8_ = nullptr, *sh_q8_ = nullptr;
+    unsigned* q8_cnt_ = nullptr;
+
+    // Opt-in planar Q4_0 draft LM head & curated draft vocabulary
+    bool draft_head_init_ = false;
+    void* draft_head_q4_ = nullptr;
+    void* draft_head_act_ = nullptr;
+    int32_t* draft_vocab_dev_ = nullptr;
+    int draft_q4_rows_ = 0;
 
     // Device scratch (PLE)
     float *ple_k_ = nullptr, *ple_v_ = nullptr, *ple_kn_ = nullptr, *ple_qn_ = nullptr;
@@ -198,8 +220,11 @@ private:
     float *att_ = nullptr, *attn_score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr;
     size_t work_halves_ = 0;
     float *ikr_ = nullptr, *iqr_ = nullptr, *iq_ = nullptr, *idx_score_ = nullptr, *sparse_tmp_ = nullptr;
+    size_t sparse_tmp_floats_ = 0;
     int32_t* sel_ = nullptr;
+    int32_t* sel_count_ = nullptr;
     float* sg_ = nullptr;
+    std::vector<char> sg_ready_;   ///< per layer: router_scores() has written sg_ (assert in moe_shared())
 
     // Device scratch (Loop cross-pass)
     float *r_prelude_ = nullptr;

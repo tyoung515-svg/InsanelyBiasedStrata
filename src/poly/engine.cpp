@@ -2280,8 +2280,7 @@ void Engine::alloc() {
 #else
     // The prompt-only buffers can go to the expert cache between prompts where every call that is not a prompt batch
     // stays off the batch paths: windows and steps under kStageRows, and --stage-rows not lowered.
-    const bool lends = vmm_ && !split_ && opt_.stage_rows >= kStageRows && std::max(opt_.window, most_step) < kStageRows &&
-                       lends_prompt_buffers();
+    const bool lends = vmm_ && !split_ && opt_.stage_rows >= kStageRows && std::max(opt_.window, most_step) < kStageRows;
 #endif
     two_scratch_ = scratch_layouts() && mmq_ && rows_ >= kStageRows && lends;
     if (two_scratch_) {
@@ -2587,9 +2586,14 @@ void Engine::dbg(const char* name, int il, const float* dev, int n) {
                  il, name, n, sum, abs, h[0], h[1], h[2]);
 }
 
+bool Engine::lin_fits_mmq(const Dev& w, int n) const {
+    return mmq_ && n >= kStageRows && w.type != kTypeF32 && w.type != kTypeBF16 &&
+           Mmq::fits((int) w.type, w.n_out, w.n_in);
+}
+
 // y = w x for n tokens.  xq is x already in Q8_1, when the caller has it.  rows_per_x below n_out gives each group
 // of rows its own input (see gemv_f32); only the float types take it.
-void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x) {
+void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool reuse_mqx) {
     if (w.type == kTypeF32 || w.type == kTypeBF16) {
         const int per = rows_per_x ? rows_per_x : w.n_out;
         const size_t count = (size_t) w.n_in * w.n_out;
@@ -2608,7 +2612,7 @@ void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, 
     }
     // a prompt batch: llama.cpp's matrix-matrix kernels read the weights once for all the tokens
     if (mmq_ && n >= kStageRows && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
-        Mmq::quantize(x, nullptr, mqx_, (int) w.type, w.n_in, w.n_in, n, st_);
+        if (!reuse_mqx) Mmq::quantize(x, nullptr, mqx_, (int) w.type, w.n_in, w.n_in, n, st_);
         return mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, mqx_, nullptr, nullptr, n, n, y, w.n_out, st_);
     }
     if (!xq) {
@@ -2621,6 +2625,19 @@ void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, 
     for (int at = 0; at < n; at += 8)
         kernels::native_mmvq((int) w.type, w.p, (const uint8_t*) xq + (size_t) at * token,
                              y + (size_t) at * w.n_out, w.n_in, w.n_out, std::min(8, n - at), st_);
+}
+
+void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq) {
+    if (w1.type == w2.type && (w1.type == kTypeF32 || w1.type == kTypeBF16) && w1.n_in == w2.n_in && n < kStageRows) {
+        gemv_pair(w1.type == kTypeBF16 ? 1 : 0, w1.p, w2.p, x, y1, y2, w1.n_in, w1.n_out, w2.n_out, n, st_);
+        return;
+    }
+    const bool pair = xq && n >= 2 && n <= 8 && w1.type == w2.type && w1.n_in == w2.n_in && !(mmq_ && n >= kStageRows);
+    if (pair && kernels::native_mmvq_pair((int) w1.type, w1.p, w2.p, xq, y1, y2, w1.n_in, w1.n_out, n, st_, w2.n_out))
+        return;
+    const bool reuse = w1.type == w2.type && w1.n_in == w2.n_in && lin_fits_mmq(w1, n) && lin_fits_mmq(w2, n);
+    lin(w1, x, y1, n, xq, 0, false);
+    lin(w2, x, y2, n, xq, 0, reuse);
 }
 
 void Engine::router_scores(const Layer& L, int n) { lin(L.gate_inp, xn_, rl_, n, xq_); }
@@ -2809,13 +2826,15 @@ bool Engine::moe_card(Layer& L, int il, int n) {
     const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, kernels::native_q8_1_bytes(n_embd_), n_used_, g_,
                                    2 * (size_t) n_ff_exp_};
     kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, 2 * n_ff_exp_, st_);
+    const bool fused_swiglu_q8 = swiglu_q8_ && !gelu_ && (n_ff_exp_ % 32 == 0);
     if (gelu_) geglu_rows(g_, h_, n_ff_exp_, rr, st_);
+    else if (fused_swiglu_q8) swiglu_clamp_q8_rows(g_, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_);
     else swiglu_clamp_rows(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_);
-    kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
+    if (!fused_swiglu_q8) kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
     const kernels::MmvqIds down{table, d_ids_, 2 * L.gu_bytes, q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
                                 (size_t) n_embd_};
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
-    moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+    if (!moe_sum_later(L, n)) moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
     return true;
 }
 
@@ -3398,6 +3417,9 @@ void Engine::run(const int32_t* tokens, int n) {
     const size_t wn = (size_t) opt_.window, base_recs = 3 * wn + (size_t) opt_.batch + 1;   // step()'s rows after
     const size_t n_passes_rec = has_loop() ? (size_t) loop_passes() : 1;
     const size_t recs = base_recs * n_passes_rec;
+    const auto moe_graph_key = [](size_t rec, bool in_card) -> size_t {
+        return (rec << 1) | (in_card ? 1u : 0u);
+    };
     const auto up = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         const size_t head = (size_t) head_key(il, m) * recs + rec;
@@ -3405,13 +3427,13 @@ void Engine::run(const int32_t* tokens, int n) {
         else layer_head(L, il, m);
         if (!L.moe || batched(L, m)) return;
         ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-        if (replay) replayed(L.shared, rec, [&] { moe_shared(L, il, m); });
+        if (replay) replayed(L.shared, moe_graph_key(rec, in_card_moe_), [&] { moe_shared(L, il, m); });
         else moe_shared(L, il, m);
     };
     const auto tail = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         dbg("ffn", il, fo_, n_embd_);
-        if (replay && L.fixed) replayed(L.tail, rec, [&] { layer_tail(L, il, m); });
+        if (replay && L.fixed) replayed(L.tail, moe_graph_key(rec, in_card_moe_), [&] { layer_tail(L, il, m); });
         else layer_tail(L, il, m);
     };
 
@@ -3519,7 +3541,7 @@ void Engine::run(const int32_t* tokens, int n) {
     const auto on_card = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         if (!card || !L.full_cached) return false;
-        if (replay && L.card == 1) replayed(L.card_moe, rec, [&] { moe_card(L, il, m); });
+        if (replay && L.card == 1) replayed(L.card_moe, moe_graph_key(rec, in_card_moe_), [&] { moe_card(L, il, m); });
         else if (!moe_card(L, il, m)) return false;
         stats_.gpu_experts += m * n_used_;
         return true;
@@ -3548,9 +3570,11 @@ void Engine::run(const int32_t* tokens, int n) {
                             Layer& L = layers_[(size_t) st.il];
                             layer_head(L, st.il, n);
                             if (L.moe) {
+                                in_card_moe_ = true;
                                 moe_shared(L, st.il, n);
                                 moe_card(L, st.il, n);
                                 layer_tail(L, st.il, n);
+                                in_card_moe_ = false;
                             }
                             if (st.layer_done) on_loop_layer_done(st.il, st.pass, n);
                         }
@@ -3644,6 +3668,9 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
         ~Clear() { p = nullptr; }
     } clear{rows_of_};
     std::vector<int> key;
+    const auto moe_graph_key = [](size_t rec, bool in_card) -> size_t {
+        return (rec << 1) | (in_card ? 1u : 0u);
+    };
     const bool step_replay = replay && !has_loop();
     auto step_layer = [&](int il) {
         Layer& L = layers_[(size_t) il];
@@ -3680,22 +3707,29 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
         }
         if (!L.moe) return;
         if (batched(L, n)) {
+            in_card_moe_ = false;
             moe_rows(L, il, n);
         } else {
             ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-            if (step_replay) replayed(L.shared, rec, [&] { moe_shared(L, il, n); });
+            const bool will_card = card && L.full_cached && L.card != 0 &&
+                                   kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                                   kernels::native_mmvq_ids_supported((int) L.d_type);
+            in_card_moe_ = will_card;
+            if (step_replay) replayed(L.shared, moe_graph_key(rec, in_card_moe_), [&] { moe_shared(L, il, n); });
             else moe_shared(L, il, n);
             if (card && L.full_cached && L.card == 1 && step_replay) {
-                replayed(L.card_moe, rec, [&] { moe_card(L, il, n); });
+                replayed(L.card_moe, moe_graph_key(rec, in_card_moe_), [&] { moe_card(L, il, n); });
                 stats_.gpu_experts += n * n_used_;
             } else if (card && L.full_cached && moe_card(L, il, n)) {
                 stats_.gpu_experts += n * n_used_;
-            } else if (moe(L, il, n)) {
-                moe_add(n);
+            } else {
+                in_card_moe_ = false;
+                if (moe(L, il, n)) moe_add(n);
             }
         }
-        if (step_replay && L.fixed) replayed(L.tail, rec, [&] { layer_tail(L, il, n); });
+        if (step_replay && L.fixed) replayed(L.tail, moe_graph_key(rec, in_card_moe_), [&] { layer_tail(L, il, n); });
         else layer_tail(L, il, n);
+        in_card_moe_ = false;
     };
     if (!has_loop()) {
         for (int il = lo_; il < hi_; ++il) step_layer(il);
@@ -4062,7 +4096,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         share = [&, to](int done, int of) { return (*asked)(lo_ * of + done * (to - lo_), n_layer_ * of); };
         return (const std::function<bool(int, int)>*) &share;
     };
-    if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead || has_loop() || has_ple()) {
+    if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead || has_loop()) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
@@ -4168,9 +4202,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 tok_ = tokens + call.at;
                 if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[c % 2], 0), "read");
                 if (il < n_layer_) {
+                    on_read_layer_call(il, tokens + call.at, pos0 + call.at, call.m);
                     layer(il, call.m);
                 } else {
-                    output_rows(0, call.m, hn_ + n_embd_);
+                    output_rows(0, call.m, draft_hidden_floats() > (size_t) n_embd_ ? nullptr : hn_ + n_embd_);
                     draft_rows(tokens + call.at, ahead_pos_ == pos_ && tokens[call.at] == ahead_tok_ ? 1 : 0, call.m);
                     ++read_draft_calls_;
                 }
@@ -4481,10 +4516,12 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         return cached_tok;
     }
     ck(cudaStreamSynchronize(cs(st_)), "draft");
-    draft_step(token, i);
-    // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
-    // where the block is unsure, four times what the block takes.
-    likeliest(logits_, draft_rows(), h_guess_, st_);
+    if (!draft_step_pick(token, i)) {
+        draft_step(token, i);
+        // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
+        // where the block is unsure, four times what the block takes.
+        likeliest(logits_, draft_rows(), h_guess_, st_);
+    }
     ck(cudaStreamSynchronize(cs(st_)), "draft");
     if (i == 0) {
         ahead_pos_ = pos_;
