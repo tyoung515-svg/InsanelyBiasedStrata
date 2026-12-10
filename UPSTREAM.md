@@ -281,6 +281,15 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   the resize throws. Class E1: the Gate changes the default draft count for every architecture that drafts (MTP, DFlash,
   lookup), and the GPU-cached window rows differ from `eval(n=1)` near ties. Rusty reports no isolated speed number for the
   Gate; the IBS measurement is in the sprint report. `poly_guesses_test` was run.
+- **F1 follow-up, `iota_` padding sized to the widest tile read** (`engine.cpp` `alloc()`; IBS-only, not in Rusty). The
+  128-int pad from F1 (Rusty `42bcb39`) is not enough once a layer's experts reach the card in several staging rounds: the
+  stream-k fixup of the MMQ kernel reads `ids_dst[col_low + jt*128 + j]` for every tile an expert has up to the widest
+  expert's, so an expert with few rows late in the call reads up to `roundup(most, 128) + 127` ids past its own rows. With
+  the narrow default staging of Phase 1 (I2, `--stage-mib 128`), compute-sanitizer memcheck of an unfrozen Qwen4 4k-prompt
+  run reported 3,102 invalid 4-byte reads, 1 to 129 bytes past the 33,280-byte `iota_` (the same errors appear on step A
+  with `--stage-mib 128`, and not with its 2048 MiB default, which hid them). `iota_` is now `rr + roundup(n, 128) + 128`
+  ints (`n` = most rows one expert can have); memcheck of the same run: 0 errors. No effect on results (the extra ids are
+  never written to), no measurable cost (about 5 KiB).
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
