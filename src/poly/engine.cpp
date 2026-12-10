@@ -10,6 +10,9 @@
 #include "glm5next.hpp"
 #include "lfm2moe.hpp"
 #include "mmq.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "moe_grouped.hpp"
+#endif
 #include "qwen35.hpp"
 #include "qwen4exp.hpp"
 #include "runtime.hpp"
@@ -2365,6 +2368,18 @@ void Engine::alloc() {
         d_wts_ = (float*) dmalloc(rr * sizeof(float), "scratch");
         h_ids_ = (int32_t*) hmalloc(rr * sizeof(int32_t), "pinned memory");
         d_slots_ = (void**) dmalloc(layers_.size() * (size_t) n_expert_ * sizeof(void*), "scratch");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        // STRATA_POLY_MOE_FUSED (IBS default differs from Rusty, which turns it on for every architecture): unset = on
+        // only where moe_card() already fuses the SwiGLU into Q8_1 (swiglu_q8_, Qwen4Exp with Turbo); =0 off; any other
+        // value forces it on for every architecture whose formats and widths it supports.
+        {
+            const char* v = std::getenv("STRATA_POLY_MOE_FUSED");
+            moe_fused_ = (v && v[0]) ? v[0] != '0' : swiglu_q8_;
+        }
+        if (moe_fused_) {
+            d_grp_ = dmalloc(1024, "scratch");
+        }
+#endif
         tab_ = (int32_t*) dmalloc(tab, "scratch");
         h_tab_ = (int32_t*) hmalloc(tab, "pinned memory");
         // Padded: mmq.cuh loads full J-element tiles (J <= 128) from ids_dst unconditionally, and the stream-k fixup
@@ -2823,6 +2838,29 @@ bool Engine::moe_card(Layer& L, int il, int n) {
     L.card = 1;
     const int rr = n * n_used_;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    bool fused_done = false;
+    if (moe_fused_ && !gelu_ &&
+        poly_moe_fused_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_)) {
+        PolyMoeFusedArgs fa;
+        fa.table = table;
+        fa.ids = d_ids_;
+        fa.up_off = L.gu_bytes;
+        fa.down_off = 2 * L.gu_bytes;
+        fa.xq = xq_;
+        fa.hq = q8_;
+        fa.out = d_;
+        fa.grp_buf = d_grp_;
+        fa.clamp_limit = clamp_exp_[(size_t) il];
+        fa.n_tok = n;
+        fa.n_used = n_used_;
+        fa.n_embd = n_embd_;
+        fa.n_ff = n_ff_exp_;
+        fused_done = poly_moe_fused_run((int) L.gu_type, (int) L.d_type, fa, st_);
+    }
+    if (!fused_done)
+#endif
+    {
     const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, kernels::native_q8_1_bytes(n_embd_), n_used_, g_,
                                    2 * (size_t) n_ff_exp_};
     kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, 2 * n_ff_exp_, st_);
@@ -2834,6 +2872,7 @@ bool Engine::moe_card(Layer& L, int il, int n) {
     const kernels::MmvqIds down{table, d_ids_, 2 * L.gu_bytes, q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
                                 (size_t) n_embd_};
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
+    }
     if (!moe_sum_later(L, n)) moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
     return true;
 }

@@ -2095,8 +2095,9 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                             src/poly/qwen4exp.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp
                             src/poly/bailingmoe3.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu
                             src/poly/kernels_dsv4.cu src/poly/kernels_bailing.cu src/poly/kernels_qwen4.cu
-                            src/poly/qwen4_fused.cu src/core/conversation_memory.cpp)
-  target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+                            src/poly/qwen4_fused.cu src/poly/moe_grouped.cu src/core/conversation_memory.cpp)
+  target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${_strata_gpu_include_directories})
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
   # memory management calls, which the HIP runtime itself provides (hip_compat/cuda.h)
   if(STRATA_ENABLE_HIP)
@@ -2121,8 +2122,10 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                       src/poly/qwen35.cpp src/poly/qwen4exp.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                       src/poly/lfm2moe.cpp src/poly/bailingmoe3.cpp src/poly/cpu_experts.cpp
                                       src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/kernels_bailing.cu
-                                      src/poly/kernels_qwen4.cu src/poly/qwen4_fused.cu src/core/conversation_memory.cpp)
+                                      src/poly/kernels_qwen4.cu src/poly/qwen4_fused.cu src/poly/moe_grouped.cu
+                                      src/core/conversation_memory.cpp)
   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml
                                                          ${_strata_gpu_include_directories})
   target_link_libraries(poly_draft_race_test PRIVATE strata_poly_mmq strata_kernels strata_spec ggml-cpu ggml-base
                                                     ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}

@@ -390,6 +390,22 @@ Step C (the Qwen4 Turbo block, E2 against the previous Qwen4 path; toggle `STRAT
   difference, not a race and not stale memory. The test now runs one engine first and does not compare it. With that, 7 of 7
   later runs match the reference bit for bit in guesses, probabilities and state (also frozen, and with a 15360 MiB cap).
 
+Step D (the Phase 4.4 kernels as toggles; each one's OFF state is token-identical to the step before):
+
+- **K7, `STRATA_POLY_MOE_FUSED`, fused grouped MoE** (`src/poly/moe_grouped.cu/.hpp` new, `engine.cpp/.hpp`, `CMakeLists.txt`; Rusty
+  `2e9a530`, a port of PolyStrata `4b6b7aa`, source commit `3649b66`; file headers are Rusty's: Niko1221 and the Strata
+  contributors, VecSzn and the PolyStrata contributors, MIT). Two launches (gate + up + SwiGLU + clamp + Q8_1 in
+  `poly_gu_fused_kernel`, then an LDS-staged `poly_down_lds_kernel`, with GPU expert dedup for a few tokens) replace the
+  three launches of `Engine::moe_card()` where the formats and widths are supported (`poly_moe_fused_supported`). **IBS default
+  differs from Rusty**: Rusty turns it on for every architecture (`a10c62c`); here, unset means on only where `swiglu_q8_` is set
+  (`Qwen4Exp` with Turbo, where `moe_card()` already fuses the SwiGLU into Q8_1 through the same `q81_div` quantization), off for
+  every other architecture; `STRATA_POLY_MOE_FUSED=0` is off everywhere, any other non-empty value forces it on for every
+  architecture the kernels support (not checked for KLD outside Qwen4). The decision is `Engine::moe_fused_`, set in `alloc()`,
+  which also allocates the 1 KiB dedup table `d_grp_` only when on; `moe_grouped.cu` is Rusty's file unchanged. Rusty
+  measured +1.09% to +4.17% on top of BELL. IBS check: frozen strict identity against the Step C binary 9/9, with the default
+  and with `STRATA_POLY_MOE_FUSED=0` (the kernel ran in a short nsys trace, but `moe_card()` only runs for fully cached layers
+  and the draft block, so without BELL a frozen run calls it once in 48 tokens; the real exercise is under BELL, below).
+
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
 Added 2026-10-24 to run DeepSeek-V4.1-Flash-1017 (ISTA-DASLab's GSQ-RCO GGUF sets) on the A6000 VM. Neither engine of
