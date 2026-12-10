@@ -381,6 +381,14 @@ Step C (the Qwen4 Turbo block, E2 against the previous Qwen4 path; toggle `STRAT
   KLD mean 0.00375, max 0.0736, top-1 agreement 97.7% (250/256); 4k MTP KLD mean 0.00457, max 0.0902, top-1 97.3% (249/256).
   Rusty's accepted range for a kernel change is KLD mean about 0.004 to 0.010 and top-1 of at least 95%. The wider matrix (1k and
   16k, other KV formats, `qwen4exp_loop`, Q4_K_M) is the next session's job.
+- **`poly_draft_race_test`: one discarded warm-up run** (`src/poly/draft_race_test.cpp`; IBS only, Step C): with Turbo the Qwen4 read
+  takes the layer-major path and gives the draft block 4 calls, so the test no longer skips (it skipped on the previous binary,
+  exit 3). It then failed: the first engine a process opens caches 13 more experts (6817 against 6804) than the later ones, because
+  the process keeps some of the VRAM it allocated, so a few experts run on the card instead of the CPU and its probabilities
+  differ from the later runs'. Runs 2 and 3 matched each other bit for bit, the failure was the same under
+  `CUDA_LAUNCH_BLOCKING=1`, and filling free VRAM and pinned memory with a pattern before each engine changed nothing: a cache
+  difference, not a race and not stale memory. The test now runs one engine first and does not compare it. With that, 7 of 7
+  later runs match the reference bit for bit in guesses, probabilities and state (also frozen, and with a 15360 MiB cap).
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 

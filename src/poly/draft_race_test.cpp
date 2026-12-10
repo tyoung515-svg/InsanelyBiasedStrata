@@ -80,6 +80,11 @@ int main(int argc, char** argv) {
     std::vector<int32_t> text(n + 1);
     for (int i = 0; i <= n; ++i) text[(size_t) i] = 1000 + (53 * i + i / 9) % 100000;
     try {
+        // The first engine a process opens finds a little more VRAM free than the later ones (the process keeps some
+        // of what it allocated), so it caches a few more experts and runs a few more of them on the card: its answer
+        // is not the later ones', and the test would take that for a race.  One run that is not compared puts every
+        // run in the same state.
+        (void) run_once(o, text, n);
         const Seen first = run_once(o, text, n);
         if (first.draft_calls < 2) {
             std::fprintf(stderr, "SKIP: the read gave the draft block %lld call(s) on the layer-major path; the race "
