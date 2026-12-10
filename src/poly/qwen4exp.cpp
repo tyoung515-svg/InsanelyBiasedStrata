@@ -4,6 +4,9 @@
 
 #include "draft_head_q4.hpp"
 #include "qwen4_fused.hpp"
+#if defined(STRATA_POLY_TC_KERNELS)
+#include "qwen4_qsa_tc.hpp"
+#endif
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #endif
@@ -1291,6 +1294,8 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
         }
     }
 
+    bool v3_gated_done = false;
+    const bool q_wo = turbo_ && (n < kStageRows) && ((n_head_ * head_dim_) % 32 == 0) && is_quant_mat(B.wo.type);
     if (dense_rows < n) {
         const int first = dense_rows;
         const int m = n - first;
@@ -1329,6 +1334,17 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
         }
         const size_t q_off = static_cast<size_t>(first) * static_cast<size_t>(n_head_) * static_cast<size_t>(head_dim_);
         if (turbo_ && (opt_.kv_format == KvFmt::kFp16 || opt_.kv_format == KvFmt::kQ8_0)) {
+#if defined(STRATA_POLY_TC_KERNELS)
+            const bool fuse_gate = (first == 0);
+            const float* qg_sub = fuse_gate ? qg_ : nullptr;
+            void* q8_sub = (fuse_gate && q_wo) ? attn_q8_ : nullptr;
+            float* out_sub = (fuse_gate && q_wo) ? nullptr : (att_ + q_off);
+            if (q4_qsa_attend_v3(q_ + q_off, keys, vals, kq, vq, nullptr, nullptr, sel_, sel_stride_, sel_count_,
+                                  out_sub, sparse_tmp_, sparse_tmp_floats_, head_dim_, n_head_, n_kv_, m, scale, 0, st_,
+                                  qg_sub, q8_sub)) {
+                v3_gated_done = fuse_gate;
+            } else
+#endif
             q4_qsa_attend(q_ + q_off, keys, vals, kq, vq, sel_, sel_stride_, sel_count_, att_ + q_off,
                           sparse_tmp_, sparse_tmp_floats_, head_dim_, n_head_, n_kv_, m, scale, 0, st_);
         } else {
@@ -1337,7 +1353,9 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
         }
     }
 
-    if (turbo_ && n < kStageRows && (n_head_ * head_dim_) % 32 == 0 && is_quant_mat(B.wo.type)) {
+    if (v3_gated_done) {
+        lin(B.wo, att_, ao_, n, q_wo ? attn_q8_ : nullptr);
+    } else if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, attn_q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, attn_q8_);
     } else {
