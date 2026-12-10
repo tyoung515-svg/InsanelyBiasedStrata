@@ -2054,6 +2054,13 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   target_include_directories(strata_poly_mmq PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq}
                                                     ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                     ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
+  if(STRATA_ENABLE_CUDA)
+    add_library(strata_gdn_mma STATIC src/kernels/cuda/gdn_mma.cu)
+    target_include_directories(strata_gdn_mma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(strata_gdn_mma PRIVATE ${_strata_gpu_runtime_target})
+    target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_GDN_MMA=1)
+    target_link_libraries(strata_poly_mmq PUBLIC strata_gdn_mma)
+  endif()
   # STRATA_POLY_MMQ_TAB: the pointer-table kernels (src/prefill/moe_mmq_tab.cuh) for the types above but MXFP4, one
   # TU each as for strata_mmq, under the same fingerprint of mmq.cuh
   if(STRATA_POLY_MMQ_TAB AND STRATA_ENABLE_CUDA)
