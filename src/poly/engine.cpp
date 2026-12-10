@@ -1,6 +1,7 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "cpu_topology.hpp"
 
 #include "bailingmoe3.hpp"
 #include "deepseek4.hpp"
@@ -75,7 +76,7 @@ bool parse_int_strict(const char* val, int& out) {
 }
 
 // A container's CPU quota is not in the affinity mask: a 25-CPU pod on a 208-thread host shows 208.
-int usable_cpus() {
+int usable_cpus(bool* quota_set = nullptr) {
     long long n = (long long) std::thread::hardware_concurrency();
 #ifdef __linux__
     cpu_set_t set;
@@ -92,9 +93,64 @@ int usable_cpus() {
             std::fclose(p);
         }
     }
-    if (quota > 0 && period > 0) n = std::min(n, std::max(1LL, quota / period));
+    if (quota > 0 && period > 0) {
+        n = std::min(n, std::max(1LL, quota / period));
+        if (quota_set) *quota_set = true;
+    }
+#elif defined(_WIN32)
+    (void) quota_set;
+    const CpuTopologySummary topo = detect_win32_cpu_topology();
+    if (topo.total_logical > 0) n = topo.total_logical;
+#else
+    (void) quota_set;
 #endif
     return (int) std::max(n, 1LL);
+}
+
+#ifdef __linux__
+int single_numa_node_cpus() {
+    if (access("/sys/devices/system/node/node1", F_OK) != 0) return 0;
+    cpu_set_t may;
+    if (sched_getaffinity(0, sizeof(may), &may) != 0) return 0;
+    int max_node = 0;
+    for (int idx = 0; idx < 1024; ++idx) {
+        const std::string path = "/sys/devices/system/node/node" + std::to_string(idx) + "/cpulist";
+        FILE* f = std::fopen(path.c_str(), "r");
+        if (!f) break;
+        std::string text;
+        char buf[1024];
+        while (text.size() < 65536) {
+            const size_t got = std::fread(buf, 1, sizeof(buf), f);
+            if (got == 0) break;
+            text.append(buf, got);
+        }
+        std::fclose(f);
+        cpu_set_t node_set;
+        CPU_ZERO(&node_set);
+        for (int cpu : parse_linux_cpulist(text.c_str())) {
+            if (cpu >= 0 && cpu < CPU_SETSIZE) CPU_SET(cpu, &node_set);
+        }
+        CPU_AND(&node_set, &node_set, &may);
+        max_node = std::max(max_node, CPU_COUNT(&node_set));
+    }
+    return max_node;
+}
+#endif
+
+// Topology-aware default worker count (~70% of logical CPUs on desktop/Windows, avoiding oversubscription).
+int default_threads(bool stay_near = true) {
+    bool quota = false;
+#ifdef _WIN32
+    const CpuTopologySummary topo = detect_win32_cpu_topology();
+    if (topo.total_logical > 0) return recommend_poly_threads(topo, false, 0);
+#endif
+    const int n = usable_cpus(&quota);
+#ifdef __linux__
+    const int node_cpus = stay_near ? single_numa_node_cpus() : 0;
+#else
+    const int node_cpus = 0;
+#endif
+    return recommend_linux_default_threads(n, quota, node_cpus, stay_near);
 }
 
 // On a machine with several NUMA nodes the file cache's pages are on the node whose CPU read them first, and the
@@ -1852,7 +1908,7 @@ void Engine::load(const Options& o) {
             }
         }
     }
-    const int threads = opt_.threads > 0 ? opt_.threads : usable_cpus();
+    const int threads = opt_.threads > 0 ? opt_.threads : default_threads(opt_.stay_near);
     mind_memory();
     std::vector<std::pair<const uint8_t*, size_t>> spans;   // the routed experts in the mapped files
     for (const Layer& L : layers_) {
