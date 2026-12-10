@@ -1032,8 +1032,8 @@ void Engine::load_shape() {
     n_layer_ = shape_i("block_count") - (nextn ? (int) nextn->u : 0);
     if (opt_.draft && opt_.window != 1) {
         const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
-        if (nextn && nextn->u == 1 && gg_->find(probe)) block_ = gg_.get();
-        else if (dg_ && dg_->find(probe)) block_ = dg_.get();
+        if (dg_ && dg_->find(probe)) block_ = dg_.get();
+        else if (nextn && nextn->u == 1 && gg_->find(probe)) block_ = gg_.get();
         else if (dg_)
             throw std::runtime_error(opt_.draft_model + " has no block that guesses ahead for this model: no tensor " +
                                      probe);
@@ -1331,7 +1331,7 @@ void Engine::fill_expert_cache() {
     };
     std::vector<Cand> cands;
     std::vector<size_t> sizes;   // the slot sizes there are; a layer's place among them is its trade number
-    size_t all = 0;
+    size_t all = 0, mtp_bytes = 0;
     for (int il = 0; il < (int) layers_.size(); ++il) {
         Layer& L = layers_[(size_t) il];
         if (!L.moe || !kernels::native_mmvq_supported((int) L.gu_type) ||
@@ -1345,16 +1345,15 @@ void Engine::fill_expert_cache() {
                                      size_t(8));
         const size_t bytes = (2 * L.gu_bytes + L.d_bytes + kTail + unit - 1) / unit * unit;
         L.slot_bytes = bytes;
+        if (draft_ && il == n_layer_) mtp_bytes = (size_t) n_expert_ * bytes;
         if (std::find(sizes.begin(), sizes.end(), bytes) == sizes.end()) sizes.push_back(bytes);
         L.trade = (int) (std::find(sizes.begin(), sizes.end(), bytes) - sizes.begin());
         slot_max_ = std::max(slot_max_, bytes);
         const double loop_w = (has_loop() && il >= loop_start() && il < loop_end()) ? (double) loop_passes() : 1.0;
-        const double draft_w = (block_layer_ && il >= n_layer_) ? 4.0 : 1.0;
-        const double prior_w = loop_w * draft_w;
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * n_expert_ + e;
             const double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
-            const double cold = (has_loop() || (block_layer_ && il >= n_layer_)) ? prior_w : 0.0;
+            const double cold = has_loop() ? loop_w : 0.0;
             cands.push_back({il, e, bytes, (used > 0.0 ? used : cold) / (double) bytes});
             all += bytes;
         }
@@ -1383,15 +1382,31 @@ void Engine::fill_expert_cache() {
     }
     zero_vram(exp_, arena + 256);   // the slots' tails stay zero (kTail)
     // Which experts is by value; where they go is by layer, a layer's side by side in the experts' order.
+    // When MTP drafting is active and the arena comfortably holds the draft layer (>= 2x its size), pin all
+    // n_expert_ draft-layer slots and place them at offset 0 of exp_ so tail cuts in shrink_cache() never evict
+    // the draft layer off the GPU-routed draft_graphs_ path.
     std::vector<Cand> taken;
     size_t room = arena;
+    const bool pin_mtp = draft_ && mtp_bytes > 0 && arena >= 2 * mtp_bytes;
+    if (pin_mtp) {
+        for (const Cand& c : cands) {
+            if (c.il != n_layer_ || c.bytes > room) continue;
+            room -= c.bytes;
+            taken.push_back(c);
+        }
+    }
     for (const Cand& c : cands) {
+        if (pin_mtp && c.il == n_layer_) continue;
         if (c.bytes > room) continue;   // a smaller expert of another layer may still fit
         room -= c.bytes;
         taken.push_back(c);
     }
-    std::sort(taken.begin(), taken.end(),
-              [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
+    std::sort(taken.begin(), taken.end(), [this](const Cand& a, const Cand& b) {
+        const bool am = draft_ && a.il == n_layer_;
+        const bool bm = draft_ && b.il == n_layer_;
+        if (am != bm) return am;
+        return a.il != b.il ? a.il < b.il : a.e < b.e;
+    });
     for (const Cand& c : taken) {
         Layer& L = layers_[(size_t) c.il];
         uint8_t* s = exp_ + exp_at_;
@@ -1549,6 +1564,7 @@ int Engine::grow_cache(size_t bytes) {
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "the expert cache");
     struct Cand {
         int il, e;
+        bool pri;
         double value;
     };
     std::vector<Cand> cands;
@@ -1559,7 +1575,7 @@ int Engine::grow_cache(size_t bytes) {
             const size_t i = (size_t) il * n_expert_ + e;
             if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
             const double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
-            cands.push_back({il, e, used / (double) L.slot_bytes});
+            cands.push_back({il, e, false, used / (double) L.slot_bytes});
         }
     }
     if (cands.empty()) return 0;
@@ -1569,8 +1585,15 @@ int Engine::grow_cache(size_t bytes) {
     }
     if (arena_.mapped < exp_at_ + kTail) return 0;
     zero_vram(exp_ + exp_at_, arena_.mapped - exp_at_);   // the new slots' tails
-    std::stable_sort(cands.begin(), cands.end(),
-                     [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
+    if (draft_ && n_layer_ < (int) layers_.size() && layers_[(size_t) n_layer_].trade >= 0 &&
+        arena_.mapped >= 2 * (size_t) n_expert_ * layers_[(size_t) n_layer_].slot_bytes) {
+        for (Cand& c : cands)
+            if (c.il == n_layer_) c.pri = true;
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.pri != b.pri) return a.pri;
+        return a.value != b.value ? a.value > b.value : a.e < b.e;
+    });
     std::vector<Cand> taken;
     size_t room = arena_.mapped - kTail - exp_at_;
     for (const Cand& c : cands) {
@@ -1802,7 +1825,8 @@ void Engine::follow(int written) {
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0) continue;
-        // Keep fully-cached GPU-routable layers intact so they stay on the sync-free moe_card() + graph path.
+        // Keep fully-cached GPU-routable layers (including the MTP draft layer) intact so they stay on the sync-free
+        // moe_card() + graph path.
         const bool keep_full = L.moe && L.card != 0 && !L.slot.empty() &&
                                std::all_of(L.slot.begin(), L.slot.end(), [](const uint8_t* p) { return p != nullptr; });
         Pick* in = in_.data() + (size_t) L.trade * most;
@@ -1870,8 +1894,8 @@ void Engine::load(const Options& o) {
     if (opt_.stage_ahead < 0) throw std::runtime_error("the batch size to stage ahead from cannot be negative");
     if (opt_.stage_rows < 1 || opt_.stage_rows > kStageRows)
         throw std::runtime_error("--stage-rows takes 1 to " + std::to_string(kStageRows));
-    if (opt_.expert_swaps < 0 || opt_.expert_swaps > 64)
-        throw std::runtime_error("0 to 64 experts can be on their way into the cache at a time");
+    if (opt_.expert_swaps < 0 || opt_.expert_swaps > 256)
+        throw std::runtime_error("0 to 256 experts can be on their way into the cache at a time");
     if (opt_.window < 0 || opt_.window > 8)
         throw std::runtime_error("a window is 1 to 8 tokens, or 0 for the model's own");
     if (opt_.tail_skip < 0) throw std::runtime_error("--tail-skip (STRATA_ROUTE_TAIL_SKIP) cannot be negative");
@@ -1969,6 +1993,12 @@ void Engine::load(const Options& o) {
             dense_ = (uint8_t*) dmalloc(dense_bytes_ + 256, "the dense weights");
             zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
         }
+    }
+    if (draft_ && block_) {
+        const TensorInfo* eh = block_->find(blk(n_layer_, "nextn.eh_proj.weight"));
+        std::fprintf(stderr, "strata-poly: draft block from %s (blk.%d.nextn.eh_proj.weight %s)\n",
+                     block_ == dg_.get() ? opt_.draft_model.c_str() : "embedded GGUF",
+                     n_layer_, eh ? eh->type_name() : "?");
     }
 
     // A guess needs the recurrent layers' state as it was before it.  Where that is a copy in VRAM for every
@@ -2818,8 +2848,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     for (int i = 0; i < rr; ++i) {
         ++count_[(size_t) ids_[(size_t) i]];
         ++use_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]];
-        // what moe() counts for follow(): the cache keeps trading for the experts the answer uses
-        if (answer && n_swap_ > 0) recent_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]] += 1.f;
+        // what moe() counts for follow(): only answers seed recent_ so prompt batches do not trigger extra swaps
+        if (answer && n_swap_ > 0 && !freeze_experts_) recent_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]] += 1.f;
     }
     // Options::tail_skip, as moe() applies it to the calls that went through it before --stage-rows was lowered: an
     // expert outside VRAM that every token of the window ranks at tail_skip or later is left out.  Its rows keep no
@@ -3750,6 +3780,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     OnCard here(device_, split_);
     if (n < kStageRows) end_read();
     run(tokens, n);
+    if (n >= kStageRows && n_swap_ > 0 && !freeze_experts_ && !all_cached()) follow(1);
     if (next_) {
         hand_on(pos_, n, pass_rows(n));
         next_->eval(tokens, n, want_logits);
@@ -4023,6 +4054,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     pos_ = pos0 + n;
     stats_.tokens += n;
+    if (n_swap_ > 0 && !freeze_experts_ && !all_cached()) follow(1);
     return true;
 }
 

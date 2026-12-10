@@ -244,6 +244,20 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   gate that reads it arrives with I8 (step B11). `--vram-cap-mib` (an IBS-only flag, step A) goes through the same
   parser. Rusty's `draft_head_q4` / `draft_vocab_file` keys wait for the Qwen4 block (Step C). No speed effect; checked as
   token-identical and by running every flag in the usage text through both parsers.
+- **I4 + I11 + I12, cache policy, MTP front-pinning and `follow(1)` after a prompt** (`engine.cpp`, `qwen4exp.cpp`; Rusty
+  `555c631` for the policy (draft-model precedence, `draft_w` removed, the `!freeze_experts_` guard on `recent_`,
+  `expert_swaps` up to 256, the `draft block from` line), `d0d6d1b` for the front-pin, `eea43e5` for `follow(1)`; one commit because the policy
+  alone leaves the MTP layer ranked last). An explicit `--draft-model` now beats a draft block embedded in `--model`
+  (`Engine::load_shape`, `Qwen4Exp::load_geometry`), the draft layer no longer gets a 4x prior weight when the cache is
+  first filled, and `recent_` is no longer raised at all under `STRATA_FREEZE_EXPERTS` (it was already raised by answers
+  only, not by prompt rows). In place of the 4x prior the draft layer is pinned: when MTP drafting is on and the arena holds at
+  least twice the layer, `fill_expert_cache` places all of its experts first (offset 0), `grow_cache` lets them take new
+  slots before any other expert, and `follow()` keeps the layer whole like any fully cached layer. After a prompt
+  batch `eval()` and `read()` call `follow(1)` when experts can still move (swaps on, not frozen, not all cached), so the
+  cache starts trading for what the prompt used before the first answer token. `--expert-swaps` accepts up to 256 (the
+  default stays 64). Class E1 (placement only). Rusty's report cites the MTP front-pin at 16k unfollowed MTP decode 132.0 -> 145.8
+  tok/s on its own build (`docs/paper/QWEN4_RUSTY_STRATA_REPORT.md`); the other parts have no isolated measurement.
+  Unmeasured on IBS in isolation; see the sprint report for the frozen identity and unfrozen speed checks.
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 

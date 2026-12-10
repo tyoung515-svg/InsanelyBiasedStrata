@@ -50,11 +50,11 @@ void Qwen4Exp::load_geometry() {
     if (n_layer_ < bc && tensor(n_layer_, "hc_attn_norm.weight") != nullptr &&
         tensor(n_layer_, "nextn.eh_proj.weight") == nullptr) {
         n_layer_ = bc;
-        // Re-check draft block at the corrected n_layer_ index
+        // Re-check draft block at the corrected n_layer_ index (explicit --draft-model wins over embedded blk.N)
         if (opt_.draft && opt_.window != 1) {
             const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
-            if (gg_->find(probe)) block_ = gg_.get();
-            else if (dg_ && dg_->find(probe)) block_ = dg_.get();
+            if (dg_ && dg_->find(probe)) block_ = dg_.get();
+            else if (gg_->find(probe)) block_ = gg_.get();
             draft_ = block_ != nullptr;
             block_layer_ = draft_;
         }
