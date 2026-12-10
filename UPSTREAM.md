@@ -209,7 +209,7 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   every non-prompt call stays under `kStageRows` and `--stage-rows` is not lowered (F9: the final Rusty condition includes
   `opt_.stage_rows >= kStageRows`). F6: `shared_scratch()` sizes `ff` with `max(n, kSumRows)` so `moe_card()` with 32 rows
   cannot overrun `g_` when `buf_rows_` is 31. `scratch_layouts()` is false for every engine until Step C, so there is one
-  scratch layout and no `two_scratch_`. Nothing lends under `STRATA_FREEZE_EXPERTS` or when every expert is cached. Rusty's
+  scratch layout and no `two_scratch_` (the Qwen4 half arrived in Step C, below). Nothing lends under `STRATA_FREEZE_EXPERTS` or when every expert is cached. Rusty's
   measurement: none alone (part of its 16k prefill gain). Unmeasured here; checked as token-identical on frozen runs, which
   do not take the lending path.
 - **I7, GPU argmax for greedy decoding (`eval_picks`)** (`engine.cpp`, `engine.hpp`, `kernels.cu`, `kernels.hpp`, `main.cpp`;
@@ -233,7 +233,7 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   prompt buffers to the expert cache between prompts on every engine, and keeps Qwen4 safe with its `two_scratch_`
   layout (decode rows and the draft block's `m * hc_` rows use a separate compact scratch). The two-scratch half is
   Step C, so here `Engine::lends_prompt_buffers()` is false for `Qwen4Exp` and its prompt buffers stay mapped. Every
-  other engine lends as in Rusty. Remove the override when `two_scratch_` is ported.
+  other engine lends as in Rusty. Removed again in Step C, where `two_scratch_` is ported (`lends_prompt_buffers()` is gone).
 - **I14, `apply_option_kv` and per-instance options** (`engine.cpp`, `engine.hpp`, `main.cpp`; Rusty `a9a4519`, the
   host-side parts, with the later `card_picks` / `halves` / `stream_stage` / `freeze_experts` keys). Every engine option
   now goes through one `apply_option_kv(Options&, key, value, &err)` (a flag's name, dashes or underscores), which checks
@@ -328,6 +328,59 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   Which thread computes a row does not change its value, so class E0 toggle: frozen identity (tokens, top-probs, cached
   experts, acceptance counts) was checked off and on. Rusty measured +2.40% to +12.36% decode at 6 and 8 GB VRAM caps and
   -6.76% to -8.53% at 16 GB (`runs/phase4.4/Phase4.4-Summary-StopPoint.md`), hence opt-in; not measured on IBS yet.
+
+Step C (the Qwen4 Turbo block, E2 against the previous Qwen4 path; toggle `STRATA_QWEN4_TURBO=0` restores that path):
+
+- **K1, Qwen4 Turbo** (`src/poly/qwen4exp.cpp/.hpp`, `qwen4_fused.cu/.hpp` new, `kernels.cu`, `include/strata/poly/kernels.hpp`,
+  `include/strata/kernels/q8_1_finite.hpp`, `engine.cpp/.hpp`, `qwen4_test.cu`, `CMakeLists.txt`; Rusty `eea43e5`, itself a
+  port of PolyStrata `eb5ff835a`, `316008cc7`, `0e9f8b600`; the files are Rusty's state at `d0d6d1b`, before its BELL / QSA_V3 /
+  GDN_PROMPT / GR_FUSED / MOE_FUSED hooks). It replaces the Qwen4 (`qwen4exp`, `qwen4exp_loop`) forward pass for decode,
+  verify and the draft block: fused GR norm + quantize + write + split-SiLU + down/up projections (`q4_gr_*`), a fused GDN
+  decode, `q4_moe_combine_gr_write` doing the MoE sum, shared-expert gate and the residual write in one launch (`moe_sum_later()`
+  / `in_card_moe_` in `Engine`), `q4_mul_sigmoid_q8_1`, a tiled QSA indexer score and radix top-k, a split-K sparse attention
+  `q4_qsa_attend` (FP16 and Q8_0 KV only; the other KV formats keep `qwen4_attend_sparse`), `draft_step_pick()` (draft head
+  and the likeliest-token pick inside the draft graph), the layer-major `read()` for PLE (`on_read_layer_call()`),
+  `swiglu_clamp_q8_rows` (SwiGLU and the Q8_1 quantization in one kernel, used by `moe_card()` where `swiglu_q8_` is set;
+  it divides with `div.full.f32` through `q81_div` when `STRATA_Q81_FASTMATH_DIV` is defined, which `kernels.cu` and
+  `qwen4_fused.cu` do) and `B6_MMVQ_ROWS=2` (`STRATA_B6_MMVQ_ROWS=0` turns it off). `qwen4_fused.cu/.hpp` carry Rusty's
+  "Ported from PolyStrata" comment and no copyright line; none was added. The draft-head files `draft_head_q4.*` (K9, B1) are
+  Rusty's, converted to UTF-8, with `--draft-head-q4` / `--draft-vocab-file` opt-in as there. The Turbo files omit
+  `qwen4_gr_fused` (GR_FUSED, not ported). Measurement on IBS: see below; Rusty never gated Turbo on its own (it is part of its
+  1.62x MTP decode and 2.98x 16k prefill over old IBS).
+  - **F5** (Rusty `094c190`): the MoE graphs (`L.shared`, `L.tail`, `L.card_moe`) are keyed `(rec << 1) | in_card_moe_`, since
+    Turbo records two combine modes for the same `rec`.
+  - **F4** (Rusty `c6c56fc`): `Qwen4Exp::shift_rows` also shifts `sg_` (only matters for a multi-row `step()` with the fused gate).
+  - **F8** (Rusty `d0d6d1b`): the batch QSA kernel is `__launch_bounds__(256,2)` (162 to 118 registers, two blocks per SM).
+- **K2, Phase 3 Qwen4 linear fusions** (Rusty `3f498bd`; `qwen4exp.cpp`, `engine.cpp/.hpp`, `kernels.cu`): `Engine::lin_pair`
+  (F32/BF16 `gemv_pair`, or `native_mmvq_pair`), `Qwen4Exp::lin_mixed` (up to five matrices on one input through the I13
+  `native_mmvq_many/mixed/mixed_rows`), the fused router + shared-expert gate (`fuse_sh_gate()`, `router_scores()` writing
+  `sg_`), and `lin(reuse_mqx)` / `lin_fits_mmq` (a prompt batch quantizes `xn_` once for matrices of one type; Rusty
+  `d95a0f6`). `lin_mixed` takes different kernels for n = 1 and n = 2..8, so a kept window row is not bit-equal to `eval(n=1)`
+  for IQ4_NL weights (boundary review item 10). IBS-only: `moe_shared()` throws `std::logic_error` if the fused gate is used
+  for a layer whose `router_scores()` never ran (boundary review item 12; a host flag cannot see which call wrote `sg_` once
+  the head replays from a graph, so it only catches a layer that never ran it).
+- **K3, `gdn_mma` tensor-core chunked GDN prefill, `STRATA_GDN_MMA` (default on)** (`src/kernels/cuda/gdn_mma*.cu/.cuh`,
+  `include/strata/kernels/gdn_mma*.hpp`, `src/poly/gdn_mma.hpp`, the `strata_gdn_mma` CMake library; Rusty `3f498bd`).
+  Adapted from ggml-org/llama.cpp `7182ef71` (PR #29353, MIT; the notices in the files are Rusty's and unchanged). Used by
+  `Qwen4Exp::run_gdn` for n >= 64 without snapshots; `STRATA_GDN_MMA=0` turns it off. The prompt split changes the GDN state
+  (boundary review item 11), so a cold prompt, a prefix-cache resume and a checkpointed resume are not bit-equal.
+- **K4, QSA `load_v` vectorization, `reuse_mqx`, `xq_` reuse** (`qwen4_fused.cu`, `qwen4exp.cpp`; Rusty `d95a0f6`, `dda424e`):
+  in Rusty's `d0d6d1b` files as they are.
+- **I6, Qwen4 half: `scratch_layouts()` / `two_scratch_`** (`qwen4exp.cpp/.hpp`; Rusty `dda424e`): the decode and draft calls
+  use a compact scratch (`buf_rows_` = `kStageRows - 1` rows; the draft block's `m * hc_` rows are cut to `buf_rows_ / hc_`) and
+  the prompt batch's scratch is lent to the expert cache between prompts, as for the other engines. This replaces the I6
+  deviation above: `Engine::lends_prompt_buffers()` and its `Qwen4Exp` override are removed.
+- **Toggle `STRATA_QWEN4_TURBO=0`** (IBS only; `qwen4exp.cpp/.hpp`, `engine.cpp/.hpp`): keeps the previous HC/GR forward pass
+  compiled next to Turbo. With it, `Qwen4Exp` does the old `hc_mix` and `qwen4_hc_combine` launches, `lin_mixed`,
+  `lin_pair`, the fused GDN decode, the fused QSA score/top-k/attend, the fused output gate, `draft_step_pick` and `gdn_mma` are
+  off, `swiglu_q8_` and `B6_MMVQ_ROWS` stay off, and the PLE `read()` runs every call whole as before. It does not undo
+  the shared pieces of Step B (staging, lending, cache policy) or the scratch layout (I6), so `cached_experts` is about 30
+  smaller than on the previous binary with the same reserve; compare with `--vram-reserve-mib` matched (see the C1 report).
+- **Turbo quality on IBS, quick probe** (`STRATA_POLY_STAGED_TILES` off, frozen, cap 15360, 256 tokens, teacher-forced on the
+  previous binary's text, KLD estimated from the top-1024 lists as in the I15 entry; previous binary = `bin\B13`): 4k no-draft
+  KLD mean 0.00375, max 0.0736, top-1 agreement 97.7% (250/256); 4k MTP KLD mean 0.00457, max 0.0902, top-1 97.3% (249/256).
+  Rusty's accepted range for a kernel change is KLD mean about 0.004 to 0.010 and top-1 of at least 95%. The wider matrix (1k and
+  16k, other KV formats, `qwen4exp_loop`, Q4_K_M) is the next session's job.
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
