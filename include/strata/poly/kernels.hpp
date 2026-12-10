@@ -425,4 +425,45 @@ void qwen4_loop_store_summary(const float* r, float* dst_stack, int n_embd, int 
 void qwen4_mtp_concat(const float* e_norm, const float* h_norm, float* out, int n_embd, int hc, int rows,
                       void* stream);
 
+// ---- GPU Doorbell (opt-in STRATA_QWEN4_BELL / STRATA_POLY_BELL_MULTI) ----
+
+constexpr int kBellJobs = 128;
+
+struct BellDeferSlot {
+    int32_t layer, n_imm, n_def, rows;
+    int32_t e[kBellJobs];
+    int32_t row[kBellJobs];
+    float w[kBellJobs];
+};
+
+struct ExpertBell {
+    volatile uint32_t ring;
+    uint32_t pad0[15];
+    volatile uint32_t ack;
+    uint32_t pad1[15];
+    volatile uint32_t abort;
+    uint32_t pad2[15];
+    int32_t layer, n, rows;
+    int32_t e[kBellJobs];
+    int32_t row[kBellJobs];
+    float w[kBellJobs];
+    alignas(64) volatile uint32_t ack_def;
+    uint32_t pad3[15];
+    BellDeferSlot dslot[2];
+};
+
+/// Atomically increments `uses[ids[k]]` for `k in [0, rr)` where `0 <= ids[k] < n_expert`.
+void count_picks(const int32_t* ids, int rr, int n_expert, int32_t* uses, void* stream);
+
+/// Rings the GPU doorbell for misses in `ids[0..rows*n_used)` where `slots[e] == nullptr` and `u < skip_from`.
+void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream,
+               int rows = 1);
+
+/// Waits until `bell->ack == seq[1]` (or `abort`), then adds `hy` (`n` floats) onto `acc`.
+void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
+
+/// Pokes `bell->ack = seq` from the stream after preceding writes are visible.
+void bell_ack(ExpertBell* bell, uint32_t seq, void* stream);
+
 }  // namespace strata::poly

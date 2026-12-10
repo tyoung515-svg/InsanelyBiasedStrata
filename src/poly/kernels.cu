@@ -2,6 +2,7 @@
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
+#include "bell.cuh"
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #include "strata/kernels/gdn_mma_policy.hpp"
@@ -2953,6 +2954,97 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
                                                                   snap, stride, sn);
     }
     gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, sigmoid_gate);
+}
+
+__global__ void count_picks_kernel(const int32_t* __restrict__ ids, int rr, int n_expert, int32_t* uses) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < rr && ids[k] >= 0 && ids[k] < n_expert) atomicAdd(&uses[ids[k]], 1);
+}
+
+void count_picks(const int32_t* ids, int rr, int n_expert, int32_t* uses, void* stream) {
+    if (rr > 0) count_picks_kernel<<<(rr + 255) / 256, 256, 0, cs(stream)>>>(ids, rr, n_expert, uses);
+}
+
+__global__ void bell_ring_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
+                                 const float* __restrict__ w, int n_expert, int n_used, int skip_from, int layer,
+                                 const float* __restrict__ x, float* hx, int n, int rows, ExpertBell* bell,
+                                 uint32_t* seq) {
+    __shared__ int jobs;
+    if (threadIdx.x == 0) {
+        if (bell_peek(&bell->abort)) {
+            jobs = 0;
+        } else {
+            int j = 0;
+            for (int t = 0; t < rows && j < kBellJobs; ++t) {
+                for (int u = 0; u < n_used && j < kBellJobs; ++u) {
+                    const int k = t * n_used + u;
+                    const int e = ids[k];
+                    if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
+                        bell->e[j] = e;
+                        bell->row[j] = t;
+                        bell->w[j] = w[k];
+                        ++j;
+                    }
+                }
+            }
+            jobs = j;
+        }
+    }
+    __syncthreads();
+    if (jobs == 0) {
+        if (threadIdx.x == 0) seq[1] = 0;
+        return;
+    }
+    const int total = rows * n;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) hx[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        bell->layer = layer;
+        bell->n = jobs;
+        bell->rows = rows;
+        __threadfence_system();
+        uint32_t s = ++seq[0];
+        if (s == 0) s = ++seq[0];
+        bell_poke(&bell->ring, s);
+        __threadfence_system();
+        seq[1] = s;
+    }
+}
+
+__global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restrict__ seq, const float* hy,
+                                float* __restrict__ acc, int n) {
+    const uint32_t s = seq[1];
+    if (s == 0) return;
+    if (threadIdx.x == 0) bell_wait(bell, s);
+    __syncthreads();
+    __threadfence_system();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) acc[i] += *(volatile const float*) (hy + i);
+}
+
+__global__ void bell_ack_kernel(ExpertBell* bell, uint32_t seq) {
+    __threadfence_system();
+    bell_poke(&bell->ack, seq);
+}
+
+void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows) {
+    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, layer, x, hx, n, rows, bell,
+                                               seq);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_ring: ") + cudaGetErrorString(e));
+}
+
+void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream) {
+    bell_add_kernel<<<1, 512, 0, cs(stream)>>>(bell, seq, hy, acc, n);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_add: ") + cudaGetErrorString(e));
+}
+
+void bell_ack(ExpertBell* bell, uint32_t seq, void* stream) {
+    bell_ack_kernel<<<1, 1, 0, cs(stream)>>>(bell, seq);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_ack: ") + cudaGetErrorString(e));
 }
 
 }  // namespace strata::poly

@@ -39,6 +39,10 @@ protected:
     void draft_step_run(int32_t token, int i);
     bool has_ple() const override { return ple_n_heads_ > 0; }
     bool ple_layer_major() const override { return turbo_; }
+    // The doorbell rides on Turbo's in_card_moe_ layout (the early ring runs inside the fused passes), so the pre-Turbo path
+    // (STRATA_QWEN4_TURBO=0) never rings it.
+    bool bells() const override { return turbo_ && bells_on_; }
+    bool bell_early_ring() const override { return turbo_ && bells_on_; }
     void on_run_tokens(const int32_t* tokens, int64_t pos, int n) override;
     void on_read_layer_call(int il, const int32_t* tokens, int64_t pos, int n) override;
     void on_reset() override;
@@ -247,6 +251,7 @@ private:
     // Device scratch (MTP draft block)
     float *mtp_en_ = nullptr, *mtp_hn_ = nullptr, *mtp_cat_ = nullptr, *mtp_r_ = nullptr;
     std::map<int, void*> draft_graphs_;  ///< non-owning handles (owned by Engine::graphs_)
+    bool bells_on_ = true;               ///< STRATA_QWEN4_BELL (default ON; =0 disables)
 };
 
 }  // namespace strata::poly

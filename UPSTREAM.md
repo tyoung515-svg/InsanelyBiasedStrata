@@ -406,6 +406,26 @@ Step D (the Phase 4.4 kernels as toggles; each one's OFF state is token-identica
   and with `STRATA_POLY_MOE_FUSED=0` (the kernel ran in a short nsys trace, but `moe_card()` only runs for fully cached layers
   and the draft block, so without BELL a frozen run calls it once in 48 tokens; the real exercise is under BELL, below).
 
+- **K5, `STRATA_QWEN4_BELL`, `STRATA_POLY_BELL`, `STRATA_POLY_BELL_MULTI`, the GPU doorbell** (`src/poly/bell.cuh` new, `kernels.cu`,
+  `include/strata/poly/kernels.hpp`, `engine.cpp/.hpp`, `qwen4exp.cpp/.hpp`; Rusty `73d930f` and the defaults of `a10c62c`, a port of
+  PolyStrata `762a86d`, `1385941`, `35bb9a7`, source commit `3649b66`; `bell.cuh` carries Rusty's header, VecSzn and the
+  PolyStrata contributors, MIT). A layer of which only some experts are cached now runs on the card too: `moe_card()` takes the
+  card's routing, points the experts that are not in VRAM at a zero slot (`d_zslots_`, `zero_slot_`), and `bell_ring` copies the
+  layer's input to a mapped pinned buffer (`hmalloc(..., live = true)`, `cudaHostAllocMapped`) and rings the CPU workers, which
+  compute the missing experts while the card works on the cached ones (`bell_serve()` on the host, `bell_job()` per ring);
+  `bell_add` folds their result into the layer output. `count_picks` keeps the per-(layer, expert) pick counts in `d_use_`,
+  which `follow()` drains into `use_`/`recent_`. `STRATA_POLY_BELL_MULTI` lets a window of up to `kCpuRows` rows ring at
+  once (`card_rows()` sizes `g_`, `h_`, `d_`, `q8_`, `d_ids_`, `d_wts_`, `h_ids_`). The MoE graphs are keyed `(rec << 2) |
+  (in_card << 1) | bell_` (F5 extended), the fused-pass graph key gains `bell_`, `window()` leaves the halves gate off and
+  `eval()` does not time a doorbell call. Qwen4Exp turns it on through `bells()` (`bells_on_`, `STRATA_QWEN4_BELL=0` off) and
+  `defer_moe_combine()` is off while ringing. IBS differences from Rusty: (1) `bells()` is `turbo_ && bells_on_`, because the early ring
+  rides on Turbo's `in_card_moe_` layout, so `STRATA_QWEN4_TURBO=0` never rings; (2) `d_use_` is allocated only when
+  `bells()`, so every other architecture, and Qwen4 with BELL off, keeps its previous VRAM layout (Rusty allocates it
+  everywhere for `STRATA_POLY_CACHE_TRACE`, which is not ported); (3) the `iota_` padding keeps IBS's `94514f01a` form
+  (`card_rr + roundup(n, 128) + 128`), which is Rusty's own later fix (`92e517e` on `fix/iota-pad`) written with `card_rr`;
+  (4) `STRATA_POLY_CACHE_TRACE` hooks of `32a04ea` are not ported. Default: Rusty's final (`a10c62c`), BELL and BELL_MULTI on,
+  `=0` off; for IBS this is only ever on for `qwen4exp` / `qwen4exp_loop` with Turbo.
+
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
 Added 2026-10-24 to run DeepSeek-V4.1-Flash-1017 (ISTA-DASLab's GSQ-RCO GGUF sets) on the A6000 VM. Neither engine of

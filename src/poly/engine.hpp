@@ -35,6 +35,7 @@ namespace strata::poly {
 
 class Shards;
 struct Likeliest;
+struct ExpertBell;
 
 /// The attention caches' storing format: fp16 (default) or quantized (Q8_0, Q4_0, IQ4_NL); opt-in via --kv.
 enum class KvFmt { kFp16 = 0, kQ8_0 = 1, kQ4_0 = 2, kIQ4_NL = 3 };
@@ -484,6 +485,8 @@ protected:
     virtual bool has_ple() const { return false; }
     /// False: a read() with per-layer token embeddings runs every call whole (eval()) instead of layer by layer.
     virtual bool ple_layer_major() const { return true; }
+    virtual bool bells() const { return false; }
+    virtual bool bell_early_ring() const { return false; }
     virtual void on_run_tokens(const int32_t* tokens, int64_t pos, int n) { (void) tokens, (void) pos, (void) n; }
     virtual void on_read_layer_call(int il, const int32_t* tokens, int64_t pos, int n) {
         (void) il, (void) tokens, (void) pos, (void) n;
@@ -534,7 +537,14 @@ protected:
     void moe_router(const Layer& L, int n);
     bool moe(Layer& L, int il, int n, const std::function<void()>* first = nullptr);
     bool card_moe(int n);
-    bool moe_card(Layer& L, int il, int n);
+    bool moe_card(Layer& L, int il, int n, bool pre_rung = false);
+    bool moe_card_ring(Layer& L, int il, int n);
+    int card_rows() const;
+    void bell_serve();
+    bool bell_job(uint32_t seq);
+    void bell_unwind();
+    bool bell_on(int n) const;
+    void sync_st(const char* what);
     /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
     /// a time (moe()).
     bool batched(const Layer& L, int n) const;
@@ -553,7 +563,7 @@ protected:
     int room(int n) const;
     int room_key(int n) const;
     void* dmalloc(size_t bytes, const char* what);
-    void* hmalloc(size_t bytes, const char* what);
+    void* hmalloc(size_t bytes, const char* what, bool live = false);
     /// A write into VRAM, on st_.  Every one of them goes through these two or is an async call on a stream of
     /// its own: see the note on h2d() in engine.cpp.
     void h2d(void* dst, const void* src, size_t bytes);
@@ -776,6 +786,18 @@ protected:
     float* d_wts_ = nullptr;
     int32_t* h_ids_ = nullptr;                    ///< pinned: the experts, back from the card
     void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
+    void** d_zslots_ = nullptr;                   ///< doorbell slot table: misses point to zero_slot_
+    uint8_t* zero_slot_ = nullptr;                ///< zeroed dummy expert slot for doorbell misses on GPU
+    ExpertBell* h_bell_ = nullptr;                ///< mapped pinned doorbell between card and host
+    uint32_t* d_bell_seq_ = nullptr;              ///< [0]: total rings, [1]: current ring seq (0 if none)
+    int32_t* d_use_ = nullptr;                    ///< per-(layer, expert) GPU router pick counter for doorbell follow()
+    std::vector<int32_t> h_use_;
+    void* ev_bell_ = nullptr;
+    bool bell_multi_ = true;                      ///< STRATA_POLY_BELL_MULTI (default ON; =0 disables)
+    bool bell_ = false;                           ///< this run()/step() call uses the doorbell
+    bool bell_counts_ = false;                    ///< d_use_ has un-drained counts from a doorbell call
+    bool bell_pending_ = false;                   ///< GPU doorbell ring(s) queued on st_, awaiting bell_serve()
+    uint32_t bell_seen_ = 0;
     void* d_grp_ = nullptr;                       ///< GPU expert dedup table for multi-token moe_card()
     bool moe_fused_ = false;                      ///< moe_card() runs the 2-launch grouped MoE (STRATA_POLY_MOE_FUSED)
     std::vector<void*> h_slots_;                  ///< what d_slots_ holds

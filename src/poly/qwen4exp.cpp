@@ -256,6 +256,9 @@ void Qwen4Exp::load_geometry() {
             }
         }
     }
+    if (const char* v = std::getenv("STRATA_QWEN4_BELL"); v && v[0] == '0') {
+        bells_on_ = false;
+    }
 }
 
 void Qwen4Exp::load_head() {
@@ -1412,7 +1415,7 @@ void Qwen4Exp::layer_head(Layer& L, int il, int n) {
 }
 
 bool Qwen4Exp::defer_moe_combine(const Layer&, int n) const {
-    return turbo_ && in_card_moe_ && n < kStageRows;
+    return turbo_ && in_card_moe_ && !bell_ && n < kStageRows;
 }
 
 bool Qwen4Exp::moe_sum_later(const Layer& L, int n) const {
