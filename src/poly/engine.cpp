@@ -814,8 +814,19 @@ void Engine::shrink_cache(size_t bytes) {
         const size_t i = (size_t) il * ne + (size_t) e;
         return Held{recent_.empty() ? 0.f : recent_[i], (prior_.empty() ? 0 : prior_[i]) + use_[i], il, e};
     };
+    // Priority only: "a is worth more than b".  Equal priority is not "more", so a cold tail slot never trades
+    // places with an equally cold one below the cut (that would be a copy for nothing).
     const auto more = [](const Held& a, const Held& b) {
         return a.recent != b.recent ? a.recent > b.recent : a.prior > b.prior;
+    };
+    // The order the two sorts below use: `more`, then (il, e), lower first.  After a long prompt hundreds of cold
+    // slots tie on (recent, prior); which of them is evicted has no meaning, but it must not depend on how a sort
+    // happens to arrange equal elements (std::sort's tie order is unspecified and differs between MSVC STL,
+    // libstdc++ and libc++).  Making the order total makes the result the same in every STL.
+    const auto before = [&](const Held& a, const Held& b) {
+        if (more(a, b)) return true;
+        if (more(b, a)) return false;
+        return a.il != b.il ? a.il < b.il : a.e < b.e;
     };
     std::vector<Held> past;
     std::vector<std::vector<Held>> low((size_t) n_trade_);   // the cached ones before the cut, by slot size
@@ -829,8 +840,8 @@ void Engine::shrink_cache(size_t bytes) {
             else low[(size_t) L.trade].push_back(held(il, e));
         }
     }
-    std::sort(past.begin(), past.end(), more);
-    for (std::vector<Held>& l : low) std::sort(l.begin(), l.end(), [&](const Held& a, const Held& b) { return more(b, a); });
+    std::sort(past.begin(), past.end(), before);
+    for (std::vector<Held>& l : low) std::sort(l.begin(), l.end(), [&](const Held& a, const Held& b) { return before(b, a); });
     std::vector<size_t> next((size_t) n_trade_, 0);
     for (const Held& x : past) {
         const Layer& L = layers_[(size_t) x.il];
