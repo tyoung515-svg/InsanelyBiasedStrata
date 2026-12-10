@@ -5,6 +5,7 @@
 #include "draft_head_q4.hpp"
 #include "qwen4_fused.hpp"
 #if defined(STRATA_POLY_TC_KERNELS)
+#include "qwen4_gdn_prompt.hpp"
 #include "qwen4_qsa_tc.hpp"
 #endif
 #ifdef STRATA_POLY_GDN_MMA
@@ -1113,7 +1114,6 @@ void Qwen4Exp::run_gdn(Block& B, int slot, int n) {
     if (B.wqkv_z.p) {
         lin(B.wqkv_z, xn_, qkvz_, n, xq_);
         if (lin_fits_mmq(B.wqkv_z, n)) mqx_type = B.wqkv_z.type;
-        qwen4_split_2(qkvz_, proj_, z_, conv_dim_, d_inner_, n, st_);
     } else {
         pair_(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
         if (lin_fits_mmq(B.wz, n)) mqx_type = B.wz.type;
@@ -1121,10 +1121,29 @@ void Qwen4Exp::run_gdn(Block& B, int slot, int n) {
     if (B.beta_alpha.p) {
         const bool reuse = mqx_type != kTypeF32 && B.beta_alpha.type == mqx_type && lin_fits_mmq(B.beta_alpha, n);
         lin(B.beta_alpha, xn_, ba_, n, xq_, 0, reuse);
-        qwen4_split_2(ba_, beta_, alpha_, v_heads_, v_heads_, n, st_);
     } else {
         pair_(B.beta, B.alpha, xn_, beta_, alpha_, n, xq_);
     }
+#if defined(STRATA_POLY_TC_KERNELS)
+    if (turbo_ && !recording_ && !snap_bits_ && n >= 16 && q4_gdn_prompt_enabled()) {
+        const float* qkv_src = B.wqkv_z.p ? qkvz_ : proj_;
+        const int qkv_str = B.wqkv_z.p ? (conv_dim_ + d_inner_) : conv_dim_;
+        const float* z_src = B.wqkv_z.p ? (qkvz_ + conv_dim_) : z_;
+        const int z_str = B.wqkv_z.p ? (conv_dim_ + d_inner_) : d_inner_;
+        const float* a_src = B.beta_alpha.p ? (ba_ + v_heads_) : alpha_;
+        const float* b_src = B.beta_alpha.p ? ba_ : beta_;
+        const int ab_str = B.beta_alpha.p ? (2 * v_heads_) : v_heads_;
+        if (q4_gdn_prompt_fused(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str, fp(B.conv), past,
+                                fp(B.dt), fp(B.a), s, fp(B.o_norm), gated_, alpha_, beta_, qkv_,
+                                static_cast<size_t>(buf_rows_) * static_cast<size_t>(conv_dim_) * sizeof(float),
+                                s_dim_, v_heads_, k_heads_, n, rms_eps_, /*sigmoid_gate=*/true, st_)) {
+            lin(B.wo, gated_, ao_, n);
+            return;
+        }
+    }
+#endif
+    if (B.wqkv_z.p) qwen4_split_2(qkvz_, proj_, z_, conv_dim_, d_inner_, n, st_);
+    if (B.beta_alpha.p) qwen4_split_2(ba_, beta_, alpha_, v_heads_, v_heads_, n, st_);
     conv4_silu(proj_, past, fp(B.conv), qkv_, conv_dim_, n, st_, snap_bits_ ? snap_at_ + (past - state_) : nullptr,
                rec_n_, snap_bits_);
 #ifdef STRATA_POLY_GDN_MMA

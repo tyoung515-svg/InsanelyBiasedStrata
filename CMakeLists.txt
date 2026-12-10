@@ -2096,7 +2096,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   set(_strata_poly_tc_srcs "")
   set(_strata_poly_tc_defs "")
   if(STRATA_ENABLE_CUDA)
-    set(_strata_poly_tc_srcs src/poly/qwen4_qsa_tc.cu)
+    set(_strata_poly_tc_srcs src/poly/qwen4_qsa_tc.cu src/poly/qwen4_gdn_prompt.cu)
     set(_strata_poly_tc_defs STRATA_POLY_TC_KERNELS=1)
   endif()
   add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
