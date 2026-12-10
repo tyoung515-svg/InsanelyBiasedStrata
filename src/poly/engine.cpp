@@ -1955,10 +1955,11 @@ void Engine::alloc() {
         d_slots_ = (void**) dmalloc(layers_.size() * (size_t) n_expert_ * sizeof(void*), "scratch");
         tab_ = (int32_t*) dmalloc(tab, "scratch");
         h_tab_ = (int32_t*) hmalloc(tab, "pinned memory");
-        iota_ = (int32_t*) dmalloc(rr * sizeof(int32_t), "scratch");
-        std::vector<int32_t> ramp(rr);
-        std::iota(ramp.begin(), ramp.end(), 0);
-        ck(cudaMemcpy(iota_, ramp.data(), rr * sizeof(int32_t), cudaMemcpyHostToDevice), "scratch");
+        // Pad by 128 ints: mmq.cuh loads full J-element tiles (J <= 128) from ids_dst unconditionally.
+        iota_ = (int32_t*) dmalloc((rr + 128) * sizeof(int32_t), "scratch");
+        std::vector<int32_t> ramp(rr + 128, 0);
+        std::iota(ramp.begin(), ramp.begin() + (ptrdiff_t) rr, 0);
+        ck(cudaMemcpy(iota_, ramp.data(), (rr + 128) * sizeof(int32_t), cudaMemcpyHostToDevice), "scratch");
 
         // One layer's experts pass through it at a time, so it never holds more than a layer has.  A model of
         // small experts has a few hundred MiB a layer, and the rest of the default would be VRAM that the
