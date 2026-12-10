@@ -95,6 +95,7 @@ struct Options {
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
     int loop_count = 0;           ///< looped architectures (bailingmoe3_loop): override loop.count (0 = use file's)
+    int vram_cap_mib = -1;        ///< -1: env STRATA_VRAM_CAP_MIB / uncapped; >=0: cap card VRAM budget in MiB
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.

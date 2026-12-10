@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -1036,6 +1037,10 @@ void usage() {
                  "                         later card, as 20 or 20,30 (default: the first card alone)\n"
                  "  --expert-profile FILE  expert use counts: read to choose the cached experts, written back on\n"
                  "                         exit and by --serve after an answer, every 10 s at most\n"
+                 "  --vram-cap-mib N       treat the card as having N MiB of VRAM, whatever it has (a test knob\n"
+                 "                         that keeps the expert split the same from run to run; also\n"
+                 "                         STRATA_VRAM_CAP_MIB)\n"
+                 "  --version              print the version and exit\n"
                  "  --no-gpu-experts       keep every routed expert on the CPU\n"
                  "  --any-node             on a PC with several NUMA nodes, let the CPU threads run on any of them\n"
                  "                         (default: on the node whose memory holds most of the experts)\n"
@@ -1141,11 +1146,26 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (a == "--model") o.model = val();
+        if (a == "--version") {
+            std::printf("strata-poly version=" STRATA_VERSION "\n");
+            return 0;
+        } else if (a == "--model") o.model = val();
         else if (a == "--serve") want_serve = true;
         else if (a == "--max-context") o.max_context = std::atoi(val());
         else if (a == "--threads") o.threads = std::atoi(val());
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
+        else if (a == "--vram-cap-mib") {
+            // Test knob: pretend the card has this much VRAM (STRATA_VRAM_CAP_MIB is the same), so the expert split
+            // does not move with what else is on the card.
+            const char* v = val();
+            char* end = nullptr;
+            const long cap = std::strtol(v, &end, 10);
+            if (end == v || *end != '\0' || cap < 0 || cap > INT_MAX) {
+                std::fprintf(stderr, "strata-poly: --vram-cap-mib takes a number of MiB, 0 or more\n");
+                return 2;
+            }
+            o.vram_cap_mib = (int) cap;
+        }
         else if (a == "--expert-profile") o.profile = val();
         else if (a == "--no-gpu-experts") o.gpu_experts = false;
         else if (a == "--any-node") o.stay_near = false;
@@ -1243,6 +1263,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
                      engine.threads());
+        std::fprintf(stderr, "strata-poly: startup cached_experts=%d total_experts=%d vram_free_mib=%lld\n",
+                     engine.cached_experts(), engine.total_experts(), (long long) engine.vram_free_mib());
         if (o.tail_skip > 0)
             std::fprintf(stderr, "strata-poly: tail skip %d: an expert outside VRAM that every token of a window ranks "
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "

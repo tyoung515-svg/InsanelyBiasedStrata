@@ -23,6 +23,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +55,23 @@ int tile_class(int rows) {
     int c = 0;
     while (c < kClasses - 1 && rows > kTile[c]) ++c;
     return c;
+}
+
+void cap_vram_info(int vram_cap_mib, size_t& free_b, size_t& total_b) {
+    if (vram_cap_mib < 0) return;
+    const size_t cap_b = size_t(vram_cap_mib) << 20;
+    const size_t used_b = total_b > free_b ? total_b - free_b : 0;
+    total_b = std::min(total_b, cap_b);
+    free_b = std::min(free_b, cap_b > used_b ? cap_b - used_b : 0);
+}
+
+bool parse_int_strict(const char* val, int& out) {
+    if (!val || !*val) return false;
+    char* end = nullptr;
+    const long long v = std::strtoll(val, &end, 10);
+    if (end == val || *end != '\0' || v < INT_MIN || v > INT_MAX) return false;
+    out = (int) v;
+    return true;
 }
 
 // A container's CPU quota is not in the affinity mask: a 25-CPU pod on a 208-thread host shows 208.
@@ -1157,6 +1175,7 @@ int64_t Engine::vram_free_mib() const {
     OnCard here(device_, split_);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    cap_vram_info(opt_.vram_cap_mib, free_b, total_b);
     const int64_t mib = (int64_t) (free_b >> 20);
     return next_ ? std::min(mib, next_->vram_free_mib()) : mib;
 }
@@ -1174,6 +1193,7 @@ void Engine::fill_expert_cache() {
     if (!opt_.gpu_experts || n_moe_ == 0) return;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    cap_vram_info(opt_.vram_cap_mib, free_b, total_b);
     const size_t ram = ram_available(), files = gg_->bytes() + (dg_ ? dg_->bytes() : 0);
     ram_tight_ = ram > 0 && files + (4ULL << 30) > ram;
     // 256 MiB at least, whatever was asked: the launches recorded later take theirs out of the reserve (mind_vram())
@@ -1344,6 +1364,7 @@ bool Engine::mind_card_vram() {
     OnCard here(device_, split_);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    cap_vram_info(opt_.vram_cap_mib, free_b, total_b);
     const int64_t free = (int64_t) (free_b >> 20);   // this card's
     if (!vmm_) {   // a cache in one allocation is filled again
         if (free >= reserve_mib_ / 4) return false;
@@ -1644,6 +1665,12 @@ void Engine::load(const Options& o) {
     // CPU instead (the cache holds it, but the split is the first token's).  What it buys: greedy answers that
     // repeat bit for bit, which is what a test, a benchmark of quality or a comparison with another engine needs.
     freeze_experts_ = freeze_experts_asked_ = std::getenv("STRATA_FREEZE_EXPERTS") != nullptr;
+    if (opt_.vram_cap_mib < 0) {
+        if (const char* v = std::getenv("STRATA_VRAM_CAP_MIB")) {
+            int cap = -1;
+            if (parse_int_strict(v, cap) && cap >= 0) opt_.vram_cap_mib = cap;
+        }
+    }
     if (freeze_experts_)
         std::fprintf(stderr, "strata-poly: the experts' split is frozen for the engine's whole run "
                              "(STRATA_FREEZE_EXPERTS): greedy answers are a function of the request alone, "
@@ -1738,6 +1765,7 @@ void Engine::load(const Options& o) {
     if (split_ && !exp_) {
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        cap_vram_info(opt_.vram_cap_mib, free_b, total_b);
         const int need = default_reserve_mib(total_b, ram_tight_);
         if (free_b <= (size_t(need) << 20))
             throw std::runtime_error("layers " + std::to_string(lo_) + " to " + std::to_string(hi_ - 1) + " leave " +
