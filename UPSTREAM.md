@@ -424,7 +424,63 @@ Step D (the Phase 4.4 kernels as toggles; each one's OFF state is token-identica
   everywhere for `STRATA_POLY_CACHE_TRACE`, which is not ported); (3) the `iota_` padding keeps IBS's `94514f01a` form
   (`card_rr + roundup(n, 128) + 128`), which is Rusty's own later fix (`92e517e` on `fix/iota-pad`) written with `card_rr`;
   (4) `STRATA_POLY_CACHE_TRACE` hooks of `32a04ea` are not ported. Default: Rusty's final (`a10c62c`), BELL and BELL_MULTI on,
-  `=0` off; for IBS this is only ever on for `qwen4exp` / `qwen4exp_loop` with Turbo.
+  `=0` off; for IBS this is only ever on for `qwen4exp` / `qwen4exp_loop` with Turbo. Rusty measured +3.85% to +18.12% decode
+  (six cells, non-overlapping, `runs/phase4.4/U-BELL.md`) and KLD mean 0.0040 to 0.0101, top-1 95.3% to 99.6% against off. IBS
+  check (frozen, cap 15360, 256 tokens, teacher-forced on the BELL-off text, KLD from top-1024 lists): BELL and BELL_MULTI on
+  against `STRATA_QWEN4_BELL=0`, 1k / 4k / 16k x no-draft / MTP: KLD mean 0.0023 to 0.0051 (max 0.138), top-1 96.9% to 99.6%
+  (MTP acceptance 75.7 to 79.2, 73.8 to 69.5, 78.5 to 70.7); BELL without MULTI at 4k and 16k: KLD 0.0023 to 0.0033, top-1 95.7% to
+  98.8%. Off is token-identical to the step before (9 of 9) and on is bit-repeatable (9 of 9 against itself). Speed on IBS:
+  see the Step D report.
+
+- **K6, `STRATA_QSA_V3`, tensor-core QSA** (`src/poly/qwen4_qsa_tc.cu/.hpp`, `qwen4_kv_nvfp4.hpp` new, `qwen4exp.cpp`, `CMakeLists.txt`;
+  Rusty `f557917` and the default of `a10c62c`, a port of PolyStrata `71ceb11`, `becd21d`, source commit `3649b66`; headers are
+  Rusty's: VecSzn and the PolyStrata contributors, MIT, with the Basalt (jesdga95) and Infernix / NInfer Apache-2.0 notice; the NVFP4
+  codec in `qwen4_kv_nvfp4.hpp` is the one Rusty carries, from Niko1221/Strata#7983 by EscobozaEstrada). A warp-specialized
+  tensor-core prompt attention, a split-K `attn_chunk_v2` and a tensor-core `verify_attn` (G = 8, head dim 256) for the FP16 and
+  Q8_0 KV caches (and an unrotated NVFP4-G16 pool that this tree never builds, since no IBS code stores one), called from
+  `Qwen4Exp::run_qsa` ahead of Turbo's split-K attend, with the sigmoid output gate and the Q8_1 quantization fused in when
+  `dense_rows == 0`. Default on (`STRATA_QSA_V3=0` off, `=2` forces `attn_chunk_v2`); it needs sm80+: the kernels carry
+  `__CUDA_ARCH__ >= 800` guards and `q4_qsa_attend_v3` returns false on an older device (`device_is_sm80`), which falls back to
+  the Turbo kernel. IBS: the sources and the hook are CUDA only (`STRATA_POLY_TC_KERNELS`, set by CMake when `STRATA_ENABLE_CUDA`,
+  so HIP, Metal and SYCL builds leave them out), and the hook needs Turbo (`STRATA_QWEN4_TURBO=0` keeps the old attend). Rusty
+  measured +13.43% / +13.88% prefill at 16k and +5.51% / +4.96% at 4k, KLD mean 0.0035 to 0.0087, top-1 95.7% to 100%. IBS check
+  (as for K5; on against `STRATA_QSA_V3=0`): 1k no-draft and MTP bit-identical (KLD 0), 4k no-draft KLD 0.0031 (top-1 96.1%), 4k MTP
+  0.0039 (97.3%), 16k no-draft 0.0034 (99.2%), 16k MTP 0.0050 (97.7%), max 0.080. Off is token-identical to the step before (9 of 9) and on is
+  bit-repeatable (9 of 9 against itself). Speed on IBS: see the Step D report.
+
+- **K8, `STRATA_POLY_GDN_PROMPT`, fused GDN prompt recurrence (opt-in, default OFF)** (`src/poly/qwen4_gdn_prompt.cu/.hpp` new,
+  `qwen4exp.cpp`, `CMakeLists.txt`; Rusty `a13a89f`, a port of PolyStrata `15ad372`, `b218be3`, source commit `3649b66`; headers are
+  Rusty's: VecSzn and the PolyStrata contributors, MIT, with the Infernix / NInfer (Ian Ranson, Neroued and contributors) and Basalt
+  Apache-2.0 notice). A NInfer-style chunk-16 fused conv, gate and delta-net recurrence for prompt batches of `n >= 16` (Qwen4
+  geometry: `s_dim` 128, 16 k heads, 32 or 48 v heads, conv kernel 4; sm80+), called from `Qwen4Exp::run_gdn` without capture or
+  snapshots; it reads the strided `qkvz` / `ba` projections itself, so the two `qwen4_split_2` launches move behind the hook, and
+  it reuses the `qkv_` scratch. `STRATA_POLY_GDN_PROMPT=1` turns it on. Like K6 it is CUDA only (`STRATA_POLY_TC_KERNELS`) and
+  needs Turbo. Rusty measured +1.63% to +2.55% prefill at 4k and 16k (5 reps; its own R2 rule says confirm below 3% at 10 reps)
+  and KLD mean 0.0060 to 0.0106, top-1 95.3% to 99.2%. IBS check (as for K5; on against off): KLD mean 0.0040 to 0.0119 (1k no-draft
+  0.0119, 1k MTP 0.0040, 4k 0.0046 / 0.0048, 16k 0.0050 / 0.0068; max 0.22), top-1 96.1% to 98.1%; Rusty's own binary on the 1k no-draft
+  cell gives 0.0116 and the same 249 of 256, so the one cell above Rusty's usual 0.010 is the kernel's, not the port's. Off (the
+  default) is token-identical to the step before (9 of 9) and on is bit-repeatable (9 of 9 against itself). Not turned on.
+
+- **B3, credit and records for the PolyStrata ports above** (`LICENSE`, this file). `LICENSE` gained "Copyright (c) 2026 VecSzn and the
+  PolyStrata contributors" in Step C. Rusty's section "Opt-in Ports from PolyStrata (`4918713..3649b66`, default OFF)" lists the five
+  switches below; here is what each is in IBS (all C++ and CUDA only, no C ABI shim and no Rust):
+  - `STRATA_POLY_MOE_FUSED` (PolyStrata `4b6b7aa`, source commit `3649b66`, MIT): `src/poly/moe_grouped.{cu,hpp}`, wired into
+    `Engine::moe_card` (`src/poly/engine.cpp`); IBS default: on only where `swiglu_q8_` is set (see K7).
+  - `STRATA_QSA_V3` (PolyStrata `71ceb11`, `becd21d`, source commit `3649b66`, MIT, Apache-2.0 Basalt and Infernix / NInfer notices
+    carried): `src/poly/qwen4_qsa_tc.{cu,hpp}`, `src/poly/qwen4_kv_nvfp4.hpp`, wired into `Qwen4Exp::run_qsa` with the fused output sigmoid
+    gate and Q8_1 quantization when `dense_rows == 0` (see K6).
+  - `STRATA_POLY_GDN_PROMPT` (PolyStrata `15ad372`, `b218be3`, source commit `3649b66`, MIT, Apache-2.0 Infernix / NInfer and Basalt
+    notices carried): `src/poly/qwen4_gdn_prompt.{cu,hpp}`, wired into `Qwen4Exp::run_gdn` for `n >= 16` without capture or snapshots
+    (see K8).
+  - `STRATA_QWEN4_BELL` and `STRATA_POLY_BELL_MULTI` (PolyStrata `762a86d`, `1385941`, `35bb9a7`, source commit `3649b66`, MIT):
+    `src/poly/bell.cuh`, `count_picks` / `bell_ring` / `bell_add` / `bell_ack` in `kernels.{hpp,cu}`, wired into `Engine` and `Qwen4Exp`
+    (see K5); `STRATA_WORKER_SPINS` is untouched.
+  - **Not ported**: `STRATA_POLY_GR_FUSED` (PolyStrata `a964020`, `becd21d`; Rusty `b8e41a1`), which Rusty measured at -1.29% to -9.35%
+    and dropped. `qwen4exp.cpp` does not need `qwen4_gr_fused.*`, so the files are not in this tree. Also not ported: FUSED_TILES and
+    SPIN_YIELD (Rusty `9440a8f`), task TICKETS (`96d17ef`), DiffLing, the C ABI shims and the DLL build, and `STRATA_POLY_CACHE_TRACE`.
+  - Files with no copyright header in Rusty, left as they are: `qwen4_fused.cu/.hpp` (only "Ported from PolyStrata"), `cpu_topology.hpp`,
+    `stage_copy.hpp`, `draft_head_q4.hpp/.cuh` (a feature description only). `qwen4_qsa_tc.hpp`, `qwen4_gdn_prompt.hpp` and
+    `moe_grouped.hpp` still say "default OFF" in their header comments, as in Rusty, where the defaults moved afterwards (`a10c62c`).
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
