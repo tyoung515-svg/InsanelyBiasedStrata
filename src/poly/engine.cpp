@@ -4810,6 +4810,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     if (!draft_) throw std::logic_error("draft: this model has no block that guesses ahead");
     if (token < 0 || token >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
     if (i < 0 || pos_ + i >= opt_.max_context) throw std::logic_error("draft: the position is outside the context");
+    end_read();
     cover(pos_ + i + 1);
     int32_t cached_tok = 0;
     float cached_prob = 0.f;
@@ -4821,7 +4822,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         *prob = cached_prob;
         return cached_tok;
     }
-    ck(cudaStreamSynchronize(cs(st_)), "draft");
+    if (i == 0) ck(cudaStreamSynchronize(cs(st_)), "draft");
     if (!draft_step_pick(token, i)) {
         draft_step(token, i);
         // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
