@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -139,16 +140,16 @@ public:
         return cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
     }
 
+    static bool penalizes(const Sampling& s) {
+        return s.penalty_last_n != 0 &&
+               (s.penalty_repeat != 1.f || s.penalty_freq != 0.f || s.penalty_present != 0.f);
+    }
+
 private:
     struct Cand {
         float logit;
         int id;
     };
-
-    static bool penalizes(const Sampling& s) {
-        return s.penalty_last_n != 0 &&
-               (s.penalty_repeat != 1.f || s.penalty_freq != 0.f || s.penalty_present != 0.f);
-    }
 
     // on pen_, the logits' copy
     void penalize(const Sampling& s, const std::vector<int32_t>& history) {
@@ -334,6 +335,7 @@ struct Session {
     std::mt19937_64 rng{std::random_device{}()};
     const std::vector<int32_t>* follow = nullptr;   // --follow: the answer's tokens, taken in place of the picks
     const float* picked_from = nullptr;             // the logits of the last token picked
+    bool need_logits = false;                       // --top-probs: caller reads picked_from, so keep full D2H logits
     long long asked = 0, reused = 0;   // prompt tokens of every request, and those of them not read again
     // Guesses at the tokens to come, checked a window at a time (Engine::window).  They come from the block some
     // files carry for it (Engine::draft), and from the conversation: when the last tokens repeat an earlier stretch
@@ -476,6 +478,14 @@ struct Session {
             else return r.produced < max_new;
             return false;
         };
+        // Greedy, unpenalized, not following a script and nothing reading the logits: the card picks the token and the
+        // logits are not copied to the host (Engine::eval_picks()).
+        const bool allow_card_picks = engine.card_picks_enabled();
+        const bool card_picks =
+            allow_card_picks && s.temperature <= 0.f && !Sampler::penalizes(s) && !follow && !need_logits;
+        // STRATA_FREEZE_EXPERTS: the Gate and the policy see fixed round times, so that a frozen run's windows (and
+        // so its draft acceptance counts) do not depend on how fast the machine happens to be.
+        const bool pin_draft = engine.freeze_experts();
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             int32_t t = pick(engine.logits());   // picked, and not shown yet
@@ -494,7 +504,9 @@ struct Session {
                 const bool ask = guesses.begin(blocks, policy);
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n) {
-                    return guesses.end(in, n, ms_since(round), engine.took_record());
+                    const bool rec = engine.took_record();
+                    const double ms = pin_draft ? (10.0 + 2.0 * (in - 1)) : ms_since(round);
+                    return guesses.end(in, n, ms, pin_draft ? false : rec);
                 };
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
                 if (ask) {
@@ -505,26 +517,29 @@ struct Session {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);
-                        if (!guesses.takes(n_d, p, ms_since(asked_at), par)) break;
+                        if (!guesses.takes(n_d, p, pin_draft ? 0.5 : ms_since(asked_at), par)) break;
                     }
                     use = policy.choose(1 + n_d, k, match);
                 }
                 if (use.t == 1) {
+                    if (card_picks) engine.eval_picks();
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
-                    t = pick(engine.logits());
+                    t = card_picks ? engine.picked(0) : pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
                     continue;
                 }
                 w[0] = t;
                 if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
+                if (card_picks) engine.eval_picks();
                 engine.window(w, use.t);
                 // logits_of(i) is what follows w[i].  A guess that is what was picked has been through the model
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
                 bool more = true;
-                t = pick(engine.logits_of(0));
-                while (right < use.t - 1 && t == w[right + 1] && (more = show(t))) t = pick(engine.logits_of(++right));
+                t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
+                while (right < use.t - 1 && t == w[right + 1] && (more = show(t)))
+                    t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
                 engine.keep(right + 1);
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
@@ -774,9 +789,15 @@ int serve(Session& ss) {
                 const int before = engine.cached_experts();
                 // The operator's resize is the one thing a freeze gives way to (STRATA_FREEZE_EXPERTS):
                 // the cache it leaves is what every request after reads, and stays frozen again.
+                struct RefreezeGuard {
+                    Engine& e;
+                    ~RefreezeGuard() { e.refreeze_experts(); }
+                };
                 engine.unfreeze_experts();
-                engine.resize_cache((int) reserve);
-                engine.refreeze_experts();
+                {
+                    RefreezeGuard refreeze{engine};
+                    engine.resize_cache((int) reserve);
+                }
                 const long long free_mib = (long long) engine.vram_free_mib();
                 std::fprintf(stderr, "strata-poly: VRAM %d MiB kept free: the expert cache %d -> %d of %d experts "
                                      "(%.2f of %.2f GiB), %lld MiB free now, in %.0f ms\n",
@@ -946,6 +967,7 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
          const Sampling& s, int top_probs) {
     std::atomic<bool> stop{false};
     std::string out;
+    ss.need_logits = top_probs > 0;
     const Session::Result r = ss.generate(
         ids, pictures, pad, -1, max_new, s, stop,
         [&](int32_t t) {
@@ -1026,7 +1048,8 @@ void usage() {
     std::fprintf(stderr,
                  "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
-                 "  --threads N            CPU threads for the experts that are not in VRAM (default: all usable)\n"
+                 "  --threads N            CPU threads for the experts that are not in VRAM (default: about 70% of the\n"
+                 "                         usable CPUs, fewer on a hybrid CPU)\n"
                  "  --vram-reserve-mib N   VRAM left free beside the expert cache, 256 at least (default: a\n"
                  "                         thirty-second of the card, 256 to 768, or a sixteenth, 512 to 1024,\n"
                  "                         when the PC's free RAM is within 4 GiB of the model's files, and then\n"
@@ -1036,6 +1059,10 @@ void usage() {
                  "                         later card, as 20 or 20,30 (default: the first card alone)\n"
                  "  --expert-profile FILE  expert use counts: read to choose the cached experts, written back on\n"
                  "                         exit and by --serve after an answer, every 10 s at most\n"
+                 "  --vram-cap-mib N       treat the card as having N MiB of VRAM, whatever it has (a test knob\n"
+                 "                         that keeps the expert split the same from run to run; also\n"
+                 "                         STRATA_VRAM_CAP_MIB)\n"
+                 "  --version              print the version and exit\n"
                  "  --no-gpu-experts       keep every routed expert on the CPU\n"
                  "  --any-node             on a PC with several NUMA nodes, let the CPU threads run on any of them\n"
                  "                         (default: on the node whose memory holds most of the experts)\n"
@@ -1050,6 +1077,8 @@ void usage() {
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
+                 "  --draft-head-q4        pack a planar Q4_0 copy of the draft LM head for faster drafting (lossless)\n"
+                 "  --draft-vocab-file F   curated little-endian int32 draft vocabulary token ID list\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
@@ -1061,8 +1090,11 @@ void usage() {
                  "                         stays as it was loaded)\n"
                  "  --prompt-batch N       prompt tokens read at a time (default 1024); about 1.4 MiB of VRAM each\n"
                  "  --stage-mib N          VRAM the experts outside the cache pass through in a prompt batch (default\n"
-                 "                         2048, or what a layer's experts take when that is less); with less, more\n"
-                 "                         of them are copied after the layer has routed\n"
+                 "                         0 = auto: 128 MiB narrow when VMM can widen for multi-batch reads, else\n"
+                 "                         2048 MiB)\n"
+                 "  --stage-read-mib N     VRAM the staging buffer temporarily widens to during multi-batch prompt\n"
+                 "                         reads, borrowing from the expert cache and returning it afterwards\n"
+                 "                         (default -1 = auto: 2048 MiB when --stage-mib is 0, else 0 = off)\n"
                  "  --stage-ahead N        from N tokens, a batch copies those experts before it routes (default 1024,\n"
                  "                         0 = never)\n"
                  "  --stage-rows N         from N tokens a call copies the experts outside the cache to the card\n"
@@ -1141,53 +1173,39 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (a == "--model") o.model = val();
-        else if (a == "--serve") want_serve = true;
-        else if (a == "--max-context") o.max_context = std::atoi(val());
-        else if (a == "--threads") o.threads = std::atoi(val());
-        else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
-        else if (a == "--expert-profile") o.profile = val();
-        else if (a == "--no-gpu-experts") o.gpu_experts = false;
-        else if (a == "--any-node") o.stay_near = false;
-        else if (a == "--no-graphs") o.graphs = false;
-        else if (a == "--kv-whole") o.kv_grow = false;
-        else if (a == "--kv") {
-            const std::string fmt = val();
-            if (fmt == "fp16" || fmt == "f16") o.kv_format = KvFmt::kFp16;
-            else if (fmt == "q8_0" || fmt == "q8") o.kv_format = KvFmt::kQ8_0;
-            else if (fmt == "q4_0" || fmt == "q4") o.kv_format = KvFmt::kQ4_0;
-            else if (fmt == "iq4_nl" || fmt == "iq4nl") o.kv_format = KvFmt::kIQ4_NL;
-            else {
-                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, or iq4_nl)\n",
-                             fmt.c_str());
+        // The options the engine takes go through apply_option_kv(), which checks the value (a flag with a value that
+        // is not a number, or an unknown --kv format, stops with exit code 2).
+        auto set_opt = [&](const char* key, const char* v) {
+            std::string err;
+            if (!strata::poly::apply_option_kv(o, key, v, &err)) {
+                std::fprintf(stderr, "strata-poly: %s\n", err.c_str());
                 std::exit(2);
             }
+        };
+        if (a == "--version") {
+            std::printf("strata-poly version=" STRATA_VERSION "\n");
+            return 0;
+        } else if (a == "--serve") {
+            want_serve = true;
+        } else if (a == "--no-gpu-experts" || a == "--any-node" || a == "--no-graphs" || a == "--kv-whole" ||
+                   a == "--no-draft" || a == "--draft-head-q4" || a == "--dump-layers") {
+            set_opt(a.c_str(), "1");
+        } else if (a == "--model" || a == "--max-context" || a == "--threads" || a == "--vram-reserve-mib" ||
+                   a == "--vram-cap-mib" || a == "--expert-profile" || a == "--kv" || a == "--window" ||
+                   a == "--draft-model" || a == "--expert-swaps" || a == "--tail-skip" || a == "--loop-count" ||
+                   a == "--layer-split" || a == "--batch" || a == "--slots" || a == "--draft-vocab" || a == "--draft-vocab-file" ||
+                   a == "--prompt-batch" || a == "--stage-mib" || a == "--stage-read-mib" || a == "--stage-ahead" ||
+                   a == "--stage-rows" || a == "--stage-overlap" || a == "--mmq-tab" || a == "--cpu-share") {
+            set_opt(a.c_str(), val());
         }
-        else if (a == "--window") o.window = std::atoi(val());
         else if (a == "--lookup") lookup = std::atoi(val());
-        else if (a == "--no-draft") o.draft = false;
-        else if (a == "--draft-model") o.draft_model = val();
-        else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
-        else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
-        else if (a == "--loop-count") o.loop_count = std::atoi(val());
-        else if (a == "--layer-split") o.layer_split = val();
-        else if (a == "--batch" || a == "--slots") o.batch = std::atoi(val());
         else if (a == "--check-batch") check = std::atoi(val());
-        else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
-        else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
-        else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
-        else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
-        else if (a == "--stage-rows") o.stage_rows = std::atoi(val());
-        else if (a == "--stage-overlap") o.stage_overlap = std::atoi(val()) != 0;
-        else if (a == "--mmq-tab") o.mmq_tab = std::atoi(val()) != 0;
-        else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());
         else if (a == "--prompt-cache") cache.o.checkpoints = std::atoi(val());
         else if (a == "--prompt-cache-every") cache.o.every = std::atoll(val());
         else if (a == "--conversation-cache-mib") cache.o.park_mib = std::atoll(val());
         else if (a == "--conversation-cache-slots") cache.o.park_slots = std::atoi(val());
         else if (a == "--conversation-cache-min-tokens") cache.o.park_min = std::atoll(val());
         else if (a == "--conversation-cache-min-free-mib") cache.min_free_mib = std::atoll(val());
-        else if (a == "--dump-layers") o.dump = true;
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
@@ -1243,6 +1261,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
                      engine.threads());
+        std::fprintf(stderr, "strata-poly: startup cached_experts=%d total_experts=%d vram_free_mib=%lld\n",
+                     engine.cached_experts(), engine.total_experts(), (long long) engine.vram_free_mib());
         if (o.tail_skip > 0)
             std::fprintf(stderr, "strata-poly: tail skip %d: an expert outside VRAM that every token of a window ranks "
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "

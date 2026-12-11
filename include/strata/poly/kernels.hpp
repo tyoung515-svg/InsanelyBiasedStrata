@@ -19,6 +19,9 @@ namespace strata::poly {
 void gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream);
 void gemv_bf16(const uint16_t* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows,
                void* stream);
+/// Two F32 (type 0) or BF16 (type 1) matrices on the same input x in one launch (exact gemv_f32/gemv_bf16 bits).
+void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* y1, float* y2, int n_in, int n_out1,
+               int n_out2, int rows, void* stream);
 /// The same for the many rows of a prompt batch, as a cuBLAS product on the stream of `blas` (blas_create), one
 /// for each group of rows_per_x outputs.  It sums in another order than gemv_f32, so a row does not come out
 /// to the last bit as it does there.  Throws std::runtime_error.
@@ -125,6 +128,8 @@ void idx_select(const float* score, int score_stride, int32_t* sel, int sel_stri
 void swiglu_clamp(const float* gate, const float* up, float* out, int n, float limit, void* stream);
 /// swiglu_clamp for rows that each hold n gate values and then n up values; out has n values a row.
 void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float limit, void* stream);
+/// Fused swiglu_clamp_rows + Q8_1 quantization directly into q8 (n % 32 == 0).
+void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream);
 /// out = gelu(gate) * up, with the tanh form of GELU that ggml's CUDA backend computes.
 void geglu(const float* gate, const float* up, float* out, int n, void* stream);
 /// geglu for rows that each hold n gate values and then n up values; out has n values a row.
@@ -235,6 +240,8 @@ struct Likeliest {
     float prob;
 };
 void likeliest(const float* logits, int n, Likeliest* out, void* stream);
+/// Argmax and its softmax probability for `rows` contiguous vocab rows (each of length `n`).
+void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream);
 /// acc[r][i] *= sigmoid(g[r][i]) for `rows` groups of n values; group r's gates start r * g_stride floats into g.
 /// With one_gate a group has one gate for all its values.
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream);
@@ -417,5 +424,46 @@ void qwen4_loop_store_summary(const float* r, float* dst_stack, int n_embd, int 
 /// `out` [rows, hc, 2 * n_embd] for Qwen4Exp MTP eh_proj.
 void qwen4_mtp_concat(const float* e_norm, const float* h_norm, float* out, int n_embd, int hc, int rows,
                       void* stream);
+
+// ---- GPU Doorbell (opt-in STRATA_QWEN4_BELL / STRATA_POLY_BELL_MULTI) ----
+
+constexpr int kBellJobs = 128;
+
+struct BellDeferSlot {
+    int32_t layer, n_imm, n_def, rows;
+    int32_t e[kBellJobs];
+    int32_t row[kBellJobs];
+    float w[kBellJobs];
+};
+
+struct ExpertBell {
+    volatile uint32_t ring;
+    uint32_t pad0[15];
+    volatile uint32_t ack;
+    uint32_t pad1[15];
+    volatile uint32_t abort;
+    uint32_t pad2[15];
+    int32_t layer, n, rows;
+    int32_t e[kBellJobs];
+    int32_t row[kBellJobs];
+    float w[kBellJobs];
+    alignas(64) volatile uint32_t ack_def;
+    uint32_t pad3[15];
+    BellDeferSlot dslot[2];
+};
+
+/// Atomically increments `uses[ids[k]]` for `k in [0, rr)` where `0 <= ids[k] < n_expert`.
+void count_picks(const int32_t* ids, int rr, int n_expert, int32_t* uses, void* stream);
+
+/// Rings the GPU doorbell for misses in `ids[0..rows*n_used)` where `slots[e] == nullptr` and `u < skip_from`.
+void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream,
+               int rows = 1);
+
+/// Waits until `bell->ack == seq[1]` (or `abort`), then adds `hy` (`n` floats) onto `acc`.
+void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
+
+/// Pokes `bell->ack = seq` from the stream after preceding writes are visible.
+void bell_ack(ExpertBell* bell, uint32_t seq, void* stream);
 
 }  // namespace strata::poly

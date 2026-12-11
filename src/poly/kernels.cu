@@ -1,6 +1,14 @@
 // src/poly/kernels.cu - see the header.  The reference for every formula is llama.cpp's graph of the model and the
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
+#define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
+#include "bell.cuh"
+#ifdef STRATA_POLY_GDN_MMA
+#include "gdn_mma.hpp"
+#include "strata/kernels/gdn_mma_policy.hpp"
+#endif
+#include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -83,6 +91,22 @@ __global__ void gemv_kernel(const W* __restrict__ w, const float* __restrict__ x
     for (int i = threadIdx.x; i < n_in; i += blockDim.x) acc += ldw(wr, i) * xr[i];
     acc = block_sum(acc, part);
     if (threadIdx.x == 0) y[tok * n_out + o] = acc;
+}
+
+template<typename W>
+__global__ void gemv_pair_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const float* __restrict__ x,
+                                 float* __restrict__ y1, float* __restrict__ y2, int n_in, int n_out1, int n_out2) {
+    __shared__ float part[32];
+    const bool second = int(blockIdx.x) >= n_out1;
+    const int o = second ? int(blockIdx.x) - n_out1 : int(blockIdx.x);
+    const int n_out = second ? n_out2 : n_out1;
+    const size_t tok = blockIdx.y;
+    const W* wr = (second ? w2 : w1) + size_t(o) * n_in;
+    const float* xr = x + tok * n_in;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < n_in; i += blockDim.x) acc += ldw(wr, i) * xr[i];
+    acc = block_sum(acc, part);
+    if (threadIdx.x == 0) (second ? y2 : y1)[tok * n_out + o] = acc;
 }
 
 }  // namespace
@@ -937,6 +961,33 @@ __global__ void swiglu_clamp_rows_kernel(const float* __restrict__ gate_up, floa
     const float g = fminf(row[i], limit);
     const float u = fminf(fmaxf(row[n + i], -limit), limit);
     out[size_t(blockIdx.y) * n + i] = g / (1.0f + expf(-g)) * u;
+}
+
+struct Q81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q81Block) == 36, "q8_1 block");
+
+__global__ void swiglu_clamp_q8_rows_kernel(const float* __restrict__ gate_up, Q81Block* __restrict__ q8, int n,
+                                            float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float* row = gate_up + size_t(blockIdx.y) * 2 * n;
+    const float g = fminf(row[i], limit);
+    const float u = fminf(fmaxf(row[n + i], -limit), limit);
+    const float h = g / (1.0f + expf(-g)) * u;
+    float amax = fabsf(h), sum = h;
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, WARP));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o, WARP);
+    }
+    const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+    const int8_t q = strata::kernels::q8_1_quant(h, d, amax);
+    const size_t idx = size_t(blockIdx.y) * n + i;
+    q8[idx >> 5].qs[idx & 31] = q;
+    if ((idx & 31) == 0) q8[idx >> 5].ds = strata::kernels::q8_1_ds(d, sum);
 }
 
 __device__ __forceinline__ float gelu(float x) {
@@ -1887,6 +1938,8 @@ __global__ void softcap_kernel(float* x, size_t n, float cap) {
 
 // One block of 1024; a thread has every 1024th value.
 __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* __restrict__ out) {
+    x += static_cast<size_t>(blockIdx.x) * static_cast<size_t>(n);
+    out += blockIdx.x;
     __shared__ float part[32];
     __shared__ int first[32];
     float m = -INFINITY;
@@ -2071,6 +2124,18 @@ __global__ void gdn_gates_kernel(float* __restrict__ alpha, float* __restrict__ 
     beta[at] = sigmoid(beta[at]);
 }
 
+#ifdef STRATA_POLY_GDN_MMA
+__global__ void gdn_log_gates_kernel(float* __restrict__ alpha, float* __restrict__ beta, const float* __restrict__ dt,
+                                     const float* __restrict__ a, int n_head, int n) {
+    const int at = blockIdx.x * blockDim.x + threadIdx.x;
+    if (at >= n) return;
+    const int h = at % n_head;
+    const float g = alpha[at] + dt[h];
+    alpha[at] = (g > 20.0f ? g : logf(1.0f + expf(g))) * a[h];
+    beta[at] = sigmoid(beta[at]);
+}
+#endif
+
 // The state's update, a warp a column: the blocks of a head share its columns among their warps, and a lane holds
 // every 32nd value of its warp's column, so a column is read and written as whole lines and its two sums are a
 // few terms a lane and a sum over the warp.  The block walks the tokens, and no warp waits for another.
@@ -2246,6 +2311,20 @@ void gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out, int
 void gemv_bf16(const uint16_t* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows,
                void* stream) {
     gemv(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+}
+
+void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* y1, float* y2, int n_in, int n_out1,
+               int n_out2, int rows, void* stream) {
+    const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
+    const dim3 grid(n_out1 + n_out2, rows);
+    if (type == 1)
+        gemv_pair_kernel<uint16_t><<<grid, threads, 0, cs(stream)>>>((const uint16_t*) w1, (const uint16_t*) w2, x, y1,
+                                                                      y2, n_in, n_out1, n_out2);
+    else
+        gemv_pair_kernel<float><<<grid, threads, 0, cs(stream)>>>((const float*) w1, (const float*) w2, x, y1, y2, n_in,
+                                                                   n_out1, n_out2);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("gemv_pair: ") + cudaGetErrorString(e));
 }
 
 // A buffer of rows is its transpose to cuBLAS, so y[row] = w x[row] is Y = W^T X.  A group's rows of w, its part
@@ -2510,6 +2589,13 @@ void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float 
     swiglu_clamp_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, out, n, limit);
 }
 
+void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream) {
+    if (rows <= 0) return;
+    if (n % 32 != 0) throw std::invalid_argument("swiglu_clamp_q8_rows: requires n % 32 == 0");
+    swiglu_clamp_q8_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, static_cast<Q81Block*>(q8), n,
+                                                                                 limit);
+}
+
 void geglu(const float* gate, const float* up, float* out, int n, void* stream) {
     geglu_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(gate, up, out, n);
 }
@@ -2763,6 +2849,11 @@ void likeliest(const float* logits, int n, Likeliest* out, void* stream) {
     likeliest_kernel<<<1, 1024, 0, cs(stream)>>>(logits, n, out);
 }
 
+void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream) {
+    if (rows <= 0) return;
+    likeliest_kernel<<<rows, 1024, 0, cs(stream)>>>(logits, n, out);
+}
+
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream) {
     for (int r = 0; r < rows; r += 65535)   // a grid has at most 65535 rows, and 4,096 tokens have 16 heads each
         mul_sigmoid_kernel<<<dim3(grid(n, 256), std::min(65535, rows - r)), 256, 0, cs(stream)>>>(
@@ -2795,6 +2886,51 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
         throw std::runtime_error(std::string("shortconv: ") + cudaGetErrorString(e));
 }
 
+#ifdef STRATA_POLY_GDN_MMA
+static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                              const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads,
+                              int rows, float norm_eps, void* stream, bool snapshots, bool sigmoid_gate) {
+    if (!kernels::gdn_mma_shape(dim, n_head, k_heads, rows, snapshots)) return false;
+    const size_t keys = size_t(k_heads) * dim, row = (2 * size_t(k_heads) + n_head) * dim;
+    kernels::GdnMmaArgs args{};
+    args.q = qkv;
+    args.k = qkv + keys;
+    args.v = qkv + 2 * keys;
+    args.log_decay = alpha;
+    args.beta = beta;
+    args.state = args.state_out = s;
+    args.output = out;
+    args.dim = dim;
+    args.heads = n_head;
+    args.key_heads = k_heads;
+    args.rows = rows;
+    args.qk_row_stride = args.v_row_stride = row;
+    args.gate_row_stride = n_head;
+    args.query_scale = 1.f;
+    if (!kernels::gdn_mma_supported(args) || !kernels::gdn_mma_available(dim, n_head, k_heads)) return false;
+    gdn_norm_kernel<<<rows * k_heads, dim, 0, cs(stream)>>>(qkv, dim, k_heads, row, norm_eps);
+    gdn_log_gates_kernel<<<grid(rows * n_head, 256), 256, 0, cs(stream)>>>(alpha, beta, dt, a, n_head, rows * n_head);
+    if (!kernels::gdn_mma_try(args, stream))
+        throw std::runtime_error("GDN MMA: prepared execution became unavailable");
+    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, sigmoid_gate);
+    return true;
+}
+
+bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                  const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                  float norm_eps, void* stream, bool snapshots) {
+    return gdn_mma_step_impl(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                             stream, snapshots, false);
+}
+
+bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                          const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                          float norm_eps, void* stream, bool snapshots) {
+    return gdn_mma_step_impl(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                             stream, snapshots, true);
+}
+#endif
+
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
               const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
               float* snap, size_t stride, unsigned snaps, bool sigmoid_gate) {
@@ -2820,4 +2956,97 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
     gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, sigmoid_gate);
 }
 
+__global__ void count_picks_kernel(const int32_t* __restrict__ ids, int rr, int n_expert, int32_t* uses) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < rr && ids[k] >= 0 && ids[k] < n_expert) atomicAdd(&uses[ids[k]], 1);
+}
+
+void count_picks(const int32_t* ids, int rr, int n_expert, int32_t* uses, void* stream) {
+    if (rr > 0) count_picks_kernel<<<(rr + 255) / 256, 256, 0, cs(stream)>>>(ids, rr, n_expert, uses);
+}
+
+__global__ void bell_ring_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
+                                 const float* __restrict__ w, int n_expert, int n_used, int skip_from, int layer,
+                                 const float* __restrict__ x, float* hx, int n, int rows, ExpertBell* bell,
+                                 uint32_t* seq) {
+    __shared__ int jobs;
+    if (threadIdx.x == 0) {
+        if (bell_peek(&bell->abort)) {
+            jobs = 0;
+        } else {
+            int j = 0;
+            for (int t = 0; t < rows && j < kBellJobs; ++t) {
+                for (int u = 0; u < n_used && j < kBellJobs; ++u) {
+                    const int k = t * n_used + u;
+                    const int e = ids[k];
+                    if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
+                        bell->e[j] = e;
+                        bell->row[j] = t;
+                        bell->w[j] = w[k];
+                        ++j;
+                    }
+                }
+            }
+            jobs = j;
+        }
+    }
+    __syncthreads();
+    if (jobs == 0) {
+        if (threadIdx.x == 0) seq[1] = 0;
+        return;
+    }
+    const int total = rows * n;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) hx[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        bell->layer = layer;
+        bell->n = jobs;
+        bell->rows = rows;
+        __threadfence_system();
+        uint32_t s = ++seq[0];
+        if (s == 0) s = ++seq[0];
+        bell_poke(&bell->ring, s);
+        __threadfence_system();
+        seq[1] = s;
+    }
+}
+
+__global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restrict__ seq, const float* hy,
+                                float* __restrict__ acc, int n) {
+    const uint32_t s = seq[1];
+    if (s == 0) return;
+    if (threadIdx.x == 0) bell_wait(bell, s);
+    __syncthreads();
+    __threadfence_system();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) acc[i] += *(volatile const float*) (hy + i);
+}
+
+__global__ void bell_ack_kernel(ExpertBell* bell, uint32_t seq) {
+    __threadfence_system();
+    bell_poke(&bell->ack, seq);
+}
+
+void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows) {
+    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, layer, x, hx, n, rows, bell,
+                                               seq);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_ring: ") + cudaGetErrorString(e));
+}
+
+void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream) {
+    bell_add_kernel<<<1, 512, 0, cs(stream)>>>(bell, seq, hy, acc, n);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_add: ") + cudaGetErrorString(e));
+}
+
+void bell_ack(ExpertBell* bell, uint32_t seq, void* stream) {
+    bell_ack_kernel<<<1, 1, 0, cs(stream)>>>(bell, seq);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_ack: ") + cudaGetErrorString(e));
+}
+
 }  // namespace strata::poly
+
+#include "draft_head_q4.cuh"

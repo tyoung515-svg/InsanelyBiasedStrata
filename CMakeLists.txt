@@ -2054,6 +2054,13 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   target_include_directories(strata_poly_mmq PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq}
                                                     ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                     ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
+  if(STRATA_ENABLE_CUDA)
+    add_library(strata_gdn_mma STATIC src/kernels/cuda/gdn_mma.cu)
+    target_include_directories(strata_gdn_mma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(strata_gdn_mma PRIVATE ${_strata_gpu_runtime_target})
+    target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_GDN_MMA=1)
+    target_link_libraries(strata_poly_mmq PUBLIC strata_gdn_mma)
+  endif()
   # STRATA_POLY_MMQ_TAB: the pointer-table kernels (src/prefill/moe_mmq_tab.cuh) for the types above but MXFP4, one
   # TU each as for strata_mmq, under the same fingerprint of mmq.cuh
   if(STRATA_POLY_MMQ_TAB AND STRATA_ENABLE_CUDA)
@@ -2084,12 +2091,23 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
     target_link_libraries(strata_poly_mmq PUBLIC ggml-base ${_strata_gpu_runtime_target})
   endif()
 
+  # The tensor-core Qwen4 kernels (STRATA_QSA_V3, STRATA_POLY_GDN_PROMPT) use cuda_fp8.h, mbarriers and sm80 instructions
+  # behind __CUDA_ARCH__ >= 800 guards; they are CUDA only, so on HIP the sources and the hooks in qwen4exp.cpp are left out.
+  set(_strata_poly_tc_srcs "")
+  set(_strata_poly_tc_defs "")
+  if(STRATA_ENABLE_CUDA)
+    set(_strata_poly_tc_srcs src/poly/qwen4_qsa_tc.cu src/poly/qwen4_gdn_prompt.cu)
+    set(_strata_poly_tc_defs STRATA_POLY_TC_KERNELS=1)
+  endif()
   add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
                             src/poly/qwen4exp.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp
                             src/poly/bailingmoe3.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu
                             src/poly/kernels_dsv4.cu src/poly/kernels_bailing.cu src/poly/kernels_qwen4.cu
+                            src/poly/qwen4_fused.cu src/poly/moe_grouped.cu ${_strata_poly_tc_srcs}
                             src/core/conversation_memory.cpp)
-  target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  target_compile_definitions(strata-poly PRIVATE ${_strata_poly_tc_defs})
+  target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${_strata_gpu_include_directories})
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
   # memory management calls, which the HIP runtime itself provides (hip_compat/cuda.h)
   if(STRATA_ENABLE_HIP)
@@ -2114,8 +2132,11 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                       src/poly/qwen35.cpp src/poly/qwen4exp.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                       src/poly/lfm2moe.cpp src/poly/bailingmoe3.cpp src/poly/cpu_experts.cpp
                                       src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/kernels_bailing.cu
-                                      src/poly/kernels_qwen4.cu src/core/conversation_memory.cpp)
+                                      src/poly/kernels_qwen4.cu src/poly/qwen4_fused.cu src/poly/moe_grouped.cu
+                                      ${_strata_poly_tc_srcs} src/core/conversation_memory.cpp)
+  target_compile_definitions(poly_draft_race_test PRIVATE ${_strata_poly_tc_defs})
   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml
                                                          ${_strata_gpu_include_directories})
   target_link_libraries(poly_draft_race_test PRIVATE strata_poly_mmq strata_kernels strata_spec ggml-cpu ggml-base
                                                     ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
@@ -2158,10 +2179,10 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                                       ${_strata_gpu_include_directories})
   target_link_libraries(poly_bailing_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   # Qwen4Exp HC / PLE / QSA / loop kernels against double-precision host reference (GPU, synthetic, no model)
-  add_executable(poly_qwen4_test src/poly/qwen4_test.cu src/poly/kernels_qwen4.cu src/poly/kernels.cu)
+  add_executable(poly_qwen4_test src/poly/qwen4_test.cu src/poly/kernels_qwen4.cu src/poly/qwen4_fused.cu src/poly/kernels.cu)
   target_include_directories(poly_qwen4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                     ${_strata_gpu_include_directories})
-  target_link_libraries(poly_qwen4_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  target_link_libraries(poly_qwen4_test PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   # the pool of the CPU experts, without a model
   add_executable(poly_workers_test src/poly/workers_test.cpp src/poly/cpu_experts.cpp)
   target_include_directories(poly_workers_test PRIVATE ${_strata_gg}/include)

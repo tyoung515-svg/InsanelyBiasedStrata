@@ -2,6 +2,15 @@
 // Reference math: llama.cpp src/models/qwen4exp.cpp and qwen4exp-loop.cpp.
 #include "qwen4exp.hpp"
 
+#include "draft_head_q4.hpp"
+#include "qwen4_fused.hpp"
+#if defined(STRATA_POLY_TC_KERNELS)
+#include "qwen4_gdn_prompt.hpp"
+#include "qwen4_qsa_tc.hpp"
+#endif
+#ifdef STRATA_POLY_GDN_MMA
+#include "gdn_mma.hpp"
+#endif
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -28,7 +37,24 @@ constexpr size_t kIdxScoreBytes = size_t(16) << 20;
 int64_t read_int_meta(const MetaValue& v) { return static_cast<int64_t>(v.u); }
 uint64_t read_u64_meta(const MetaValue& v) { return v.u; }
 
+bool is_quant_mat(uint32_t t) { return t != kTypeF32 && t != 1u && t != kTypeBF16; }
+
 }  // namespace
+
+Qwen4Exp::Qwen4Exp(bool looped) : looped_(looped) {
+    // STRATA_QWEN4_TURBO=0 keeps the pre-Turbo forward path (IBS-only toggle, see UPSTREAM.md).  Read once per engine.
+    if (const char* v = std::getenv("STRATA_QWEN4_TURBO")) turbo_ = !(v[0] == '0' && v[1] == 0);
+    swiglu_q8_ = turbo_;
+    prev_b6_ = kernels::native_mmvq_b6_rows();
+    if (turbo_ && prev_b6_ == 0) {
+        const char* env = std::getenv("STRATA_B6_MMVQ_ROWS");
+        if (!env || std::atoi(env) != 0) kernels::native_mmvq_set_b6_rows(2);
+    }
+}
+
+Qwen4Exp::~Qwen4Exp() {
+    kernels::native_mmvq_set_b6_rows(prev_b6_);
+}
 
 void Qwen4Exp::begin_pass() {
     blocks_.assign(layers_.size(), Block{});
@@ -50,11 +76,11 @@ void Qwen4Exp::load_geometry() {
     if (n_layer_ < bc && tensor(n_layer_, "hc_attn_norm.weight") != nullptr &&
         tensor(n_layer_, "nextn.eh_proj.weight") == nullptr) {
         n_layer_ = bc;
-        // Re-check draft block at the corrected n_layer_ index
+        // Re-check draft block at the corrected n_layer_ index (explicit --draft-model wins over embedded blk.N)
         if (opt_.draft && opt_.window != 1) {
             const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
-            if (gg_->find(probe)) block_ = gg_.get();
-            else if (dg_ && dg_->find(probe)) block_ = dg_.get();
+            if (dg_ && dg_->find(probe)) block_ = dg_.get();
+            else if (gg_->find(probe)) block_ = gg_.get();
             draft_ = block_ != nullptr;
             block_layer_ = draft_;
         }
@@ -233,6 +259,9 @@ void Qwen4Exp::load_geometry() {
                              req, n_passes_file_);
             }
         }
+    }
+    if (const char* v = std::getenv("STRATA_QWEN4_BELL"); v && v[0] == '0') {
+        bells_on_ = false;
     }
 }
 
@@ -466,6 +495,10 @@ void Qwen4Exp::alloc_caches() {
             sel_ = static_cast<int32_t*>(
                 dmalloc(static_cast<size_t>(rows_) * static_cast<size_t>(sel_stride_) * sizeof(int32_t), "QSA sel"));
         }
+        if (!sel_count_) {
+            sel_count_ = static_cast<int32_t*>(
+                dmalloc(static_cast<size_t>(rows_) * sizeof(int32_t), "QSA sel_count"));
+        }
     }
 
     if (ple_n_heads_ > 0) {
@@ -478,10 +511,74 @@ void Qwen4Exp::alloc_caches() {
             seq_toks_.assign(static_cast<size_t>(n_seq), std::vector<int32_t>(static_cast<size_t>(opt_.max_context), -1));
         }
     }
+
+    if (!q8_cnt_) {
+        const size_t n_cnt = static_cast<size_t>(std::max(hc_lr_, n_embd_) / 32);
+        q8_cnt_ = static_cast<unsigned*>(dmalloc(n_cnt * sizeof(unsigned), "Q4 q8_cnt"));
+        zero_vram(q8_cnt_, n_cnt * sizeof(unsigned));
+    }
+
+    if (draft_ && output_.p && !draft_head_init_) {
+        setup_draft_head_q4();
+    }
+}
+
+void Qwen4Exp::setup_draft_head_q4() {
+    draft_head_init_ = true;
+    std::string vocab_path = opt_.draft_vocab_file;
+    if (vocab_path.empty()) {
+        if (const char* env = std::getenv("STRATA_QWEN4_DRAFT_VOCAB_FILE"); env && *env) vocab_path = env;
+    }
+    bool use_q4 = opt_.draft_head_q4;
+    if (!use_q4) {
+        if (const char* env = std::getenv("STRATA_QWEN4_DRAFT_HEAD_Q4"); env && std::atoi(env) != 0) use_q4 = true;
+    }
+
+    std::vector<int32_t> vocab_ids;
+    if (!vocab_path.empty()) {
+        std::string err;
+        if (!load_draft_vocab_file(vocab_path, n_vocab_, vocab_ids, err)) {
+            throw std::runtime_error("qwen4exp: " + err);
+        }
+        draft_vocab_dev_ = static_cast<int32_t*>(dmalloc(vocab_ids.size() * sizeof(int32_t), "Q4 draft vocab"));
+        h2d(draft_vocab_dev_, vocab_ids.data(), vocab_ids.size() * sizeof(int32_t));
+    }
+
+    if (!use_q4) {
+        if (draft_vocab_dev_) {
+            // Curated vocab without Q4_0 requires Q4_0 packing (or full gather); auto-enable Q4_0 when supported.
+            use_q4 = q4_draft_head_type_supported(output_.type) &&
+                     (n_embd_ % q4_draft_head_type_align(output_.type) == 0);
+        }
+        if (!use_q4) return;
+    }
+
+    if (!q4_draft_head_type_supported(output_.type) || (n_embd_ % q4_draft_head_type_align(output_.type) != 0)) {
+        std::fprintf(stderr, "strata-poly: --draft-head-q4 skipped (unsupported output.weight type %u or n_embd %d)\n",
+                     output_.type, n_embd_);
+        return;
+    }
+
+    draft_q4_rows_ = draft_vocab_dev_ ? static_cast<int>(vocab_ids.size()) : Engine::draft_rows();
+    const size_t q4_bytes = q4_draft_head_bytes(n_embd_, draft_q4_rows_);
+    const size_t act_bytes = q4_draft_head_act_bytes(n_embd_, 1);
+    draft_head_q4_ = dmalloc(q4_bytes, "Q4 draft head");
+    draft_head_act_ = dmalloc(act_bytes, "Q4 draft head act");
+    q4_draft_head_pack(output_.p, output_.type, n_embd_, n_vocab_, draft_vocab_dev_, draft_q4_rows_, draft_head_q4_, st_);
+    ck(cudaStreamSynchronize(cs(st_)), "q4_draft_head_pack");
+    std::fprintf(stderr, "strata-poly: qwen4exp: planar Q4_0 draft head active (%d rows, %.1f MiB%s)\n",
+                 draft_q4_rows_, double(q4_bytes) / double(1ull << 20),
+                 draft_vocab_dev_ ? ", curated vocab" : "");
 }
 
 void Qwen4Exp::assign_scratch() {
-    const size_t n = static_cast<size_t>(rows_);
+    const size_t n = static_cast<size_t>(buf_rows_);
+    chunk_ = static_cast<int>(std::clamp<size_t>(
+        kAttnScoreFloats / (static_cast<size_t>(n_head_) * static_cast<size_t>(dense_max_kv_)), 1, n));
+    if (kpool_ > 0) {
+        idx_score_rows_ = static_cast<int>(std::clamp<size_t>(
+            kIdxScoreBytes / (static_cast<size_t>(idx_score_stride_) * sizeof(float)), 1, n));
+    }
     const size_t heads = n * static_cast<size_t>(n_head_) * static_cast<size_t>(head_dim_);
     const size_t kv = n * static_cast<size_t>(n_kv_) * static_cast<size_t>(head_dim_);
 
@@ -492,6 +589,10 @@ void Qwen4Exp::assign_scratch() {
     hc_gate_ = fbuf(n * static_cast<size_t>(hc_dim_));
     inj_attn_ = fbuf(n * static_cast<size_t>(hc_));
     inj_ffn_ = fbuf(n * static_cast<size_t>(hc_));
+    hc_xq_ = fbuf((n * kernels::native_q8_1_bytes(hc_dim_) + 3) / 4);
+    hc_lo_xq_ = fbuf((n * kernels::native_q8_1_bytes(hc_lr_) + 3) / 4);
+    attn_q8_ = fbuf((n * kernels::native_q8_1_bytes(std::max(d_inner_, n_head_ * head_dim_)) + 3) / 4);
+    sh_q8_ = fbuf((n * kernels::native_q8_1_bytes(std::max(32, n_ff_shexp_)) + 3) / 4);
 
     // PLE scratch
     if (ple_n_heads_ > 0) {
@@ -522,22 +623,27 @@ void Qwen4Exp::assign_scratch() {
     v_ = fbuf(kv);
     att_ = fbuf(heads);
     attn_score_ = fbuf(static_cast<size_t>(chunk_) * static_cast<size_t>(n_head_) * static_cast<size_t>(dense_max_kv_));
-    if (rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * static_cast<size_t>(n_head_));
-    if (rows_ >= kStageRows && kv_is_quant(opt_.kv_format)) {
+    if (buf_rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * static_cast<size_t>(n_head_));
+    else awork_ = nullptr;
+    if (buf_rows_ >= kStageRows && kv_is_quant(opt_.kv_format)) {
         work_halves_ = static_cast<size_t>(std::min(1024, dense_max_kv_)) * static_cast<size_t>(n_kv_) *
                        static_cast<size_t>(head_dim_);
         q8w_ = fbuf((2 * work_halves_ + 1) / 2);
+    } else {
+        q8w_ = nullptr;
     }
     if (kpool_ > 0) {
         ikr_ = fbuf(n * static_cast<size_t>(idx_dim_));
         iqr_ = fbuf(n * static_cast<size_t>(idx_heads_) * static_cast<size_t>(idx_dim_));
         iq_ = fbuf(n * static_cast<size_t>(idx_heads_) * static_cast<size_t>(idx_dim_));
         idx_score_ = fbuf(static_cast<size_t>(idx_score_rows_) * static_cast<size_t>(idx_score_stride_));
-        sparse_tmp_ = fbuf(qwen4_sparse_work_floats(n_head_, head_dim_));
+        sparse_tmp_floats_ = std::max(qwen4_sparse_work_floats(n_head_, head_dim_),
+                                      q4_qsa_attend_part_floats(16, n_head_, sel_stride_, head_dim_));
+        sparse_tmp_ = fbuf(sparse_tmp_floats_);
     }
     sg_ = fbuf(n);
     axes_ = reinterpret_cast<int32_t*>(fbuf(n * 3));
-    if (scratch_) h_axes_.resize(n * 3);
+    if (scratch_ && h_axes_.size() < n * 3) h_axes_.resize(n * 3);
 
     // Loop cross-pass scratch
     if (looped_ && n_passes_run_ > 1) {
@@ -588,8 +694,13 @@ void Qwen4Exp::gather_ple_row(int64_t row_idx, float* dst) const {
     }
 }
 
+void Qwen4Exp::on_read_layer_call(int il, const int32_t* tokens, int64_t pos, int n) {
+    if (blocks_[static_cast<size_t>(il)].is_ple) on_run_tokens(tokens, pos, n);
+}
+
 void Qwen4Exp::on_run_tokens(const int32_t* tokens, int64_t pos, int n) {
     if (ple_n_heads_ <= 0 || n <= 0) return;
+    if (n >= kStageRows) ck(cudaStreamSynchronize(cs(st_)), "PLE host sync");
     auto& hist = seq_toks_[static_cast<size_t>(bound_)];
     const int32_t img_tok = ple_image_tok_ != 0 ? ple_image_tok_ : ple_eos_;
 
@@ -866,26 +977,72 @@ void Qwen4Exp::load_card_rows(const uint8_t* src, int64_t from, int64_t count, i
 }
 
 void Qwen4Exp::hc_mix(const float* r, const Dev& w_norm, const Dev& w_down_inj, const Dev& w_down, const Dev& w_up,
-                      const Dev& w_inj, float* mixed_out, float* inj_out, int n) {
-    qwen4_grouped_rms_norm(r, fp(w_norm), hc_xn_, n_embd_, hc_, n, rms_eps_, st_);
-    if (w_down_inj.p) {
-        lin(w_down_inj, hc_xn_, hc_lo_inj_, n);
-        qwen4_hc_scale_silu_split(hc_lo_inj_, hc_lo_, inj_out, hc_lr_, hc_, n, st_);
+                      const Dev& w_inj, float* mixed_out, float* inj_out, int n,
+                      void* mixed_xq, float* r_write, const float* prev_bo, const float* prev_inj) {
+    if (!turbo_) {
+        // pre-Turbo: the attention's residual scatter is its own launch, and the callers' quantization is done here
+        if (r_write && prev_bo && prev_inj) qwen4_hc_combine(r_write, prev_bo, prev_inj, n_embd_, hc_, n, st_);
+        qwen4_grouped_rms_norm(r, fp(w_norm), hc_xn_, n_embd_, hc_, n, rms_eps_, st_);
+        if (w_down_inj.p) {
+            lin(w_down_inj, hc_xn_, hc_lo_inj_, n);
+            qwen4_hc_scale_silu_split(hc_lo_inj_, hc_lo_, inj_out, hc_lr_, hc_, n, st_);
+        } else {
+            lin(w_down, hc_xn_, hc_lo_inj_, n);
+            qwen4_hc_scale_silu_split(hc_lo_inj_, hc_lo_, nullptr, hc_lr_, hc_, n, st_);
+            if (w_inj.p && inj_out) {
+                lin(w_inj, hc_xn_, inj_out, n);
+                axpy(inj_out, 1.f / float(hc_), inj_out, n * hc_, false, st_);
+            }
+        }
+        lin(w_up, hc_lo_, hc_gate_, n);
+        qwen4_hc_mix(hc_xn_, hc_gate_, mixed_out, n_embd_, hc_, n, st_);
+        if (mixed_xq) kernels::native_quantize_q8_1(mixed_out, mixed_xq, n_embd_ * n, 1, st_);
+        return;
+    }
+    const bool small = (n >= 1 && n <= 8);
+    const Dev& down = w_down_inj.p ? w_down_inj : w_down;
+    const bool has_inj = (w_down_inj.p != nullptr);
+    const bool need_xn_xq = small && (n_embd_ % 32 == 0) &&
+                            (is_quant_mat(down.type) || (!has_inj && w_inj.p && is_quant_mat(w_inj.type)));
+    const bool need_lo_xq = small && (hc_lr_ % 32 == 0) && is_quant_mat(w_up.type);
+
+    if (r_write && prev_bo && prev_inj) {
+        q4_gr_write_norm_quant(r_write, prev_bo, prev_inj, fp(w_norm), hc_xn_, need_xn_xq ? hc_xq_ : nullptr,
+                               n_embd_, hc_, n, rms_eps_, st_);
     } else {
-        lin(w_down, hc_xn_, hc_lo_inj_, n);
-        qwen4_hc_scale_silu_split(hc_lo_inj_, hc_lo_, nullptr, hc_lr_, hc_, n, st_);
-        if (w_inj.p && inj_out) {
-            lin(w_inj, hc_xn_, inj_out, n);
-            axpy(inj_out, 1.f / float(hc_), inj_out, n * hc_, false, st_);
+        q4_gr_norm_quant(r, fp(w_norm), hc_xn_, need_xn_xq ? hc_xq_ : nullptr, n_embd_, hc_, n, rms_eps_, st_);
+    }
+
+    const bool down_fused = small && q4_gr_down_silu_quant(static_cast<int>(down.type), down.p,
+                                                           need_xn_xq ? hc_xq_ : nullptr, hc_xn_, hc_lo_,
+                                                           need_lo_xq ? hc_lo_xq_ : nullptr,
+                                                           has_inj ? inj_out : nullptr, q8_cnt_,
+                                                           hc_dim_, hc_lr_, hc_, has_inj, n, st_);
+    if (!down_fused) {
+        if (has_inj) {
+            lin(w_down_inj, hc_xn_, hc_lo_inj_, n, need_xn_xq ? hc_xq_ : nullptr);
+            q4_gr_split_silu_quant(hc_lo_inj_, hc_lo_, need_lo_xq ? hc_lo_xq_ : nullptr, inj_out, hc_lr_, hc_, n, st_);
+        } else {
+            lin(w_down, hc_xn_, hc_lo_, n, need_xn_xq ? hc_xq_ : nullptr);
+            q4_gr_silu_quant(hc_lo_, need_lo_xq ? hc_lo_xq_ : nullptr, hc_lr_, hc_, n, st_);
         }
     }
-    lin(w_up, hc_lo_, hc_gate_, n);
-    qwen4_hc_mix(hc_xn_, hc_gate_, mixed_out, n_embd_, hc_, n, st_);
+    if (!has_inj && w_inj.p && inj_out) {
+        lin(w_inj, hc_xn_, inj_out, n, need_xn_xq ? hc_xq_ : nullptr);
+    }
+
+    const bool up_fused = small && q4_gr_up_gate_mean_quant(static_cast<int>(w_up.type), w_up.p,
+                                                            need_lo_xq ? hc_lo_xq_ : nullptr, hc_lo_, hc_xn_,
+                                                            mixed_out, mixed_xq, q8_cnt_,
+                                                            n_embd_, hc_, hc_lr_, n, st_);
+    if (!up_fused) {
+        lin(w_up, hc_lo_, hc_gate_, n, need_lo_xq ? hc_lo_xq_ : nullptr);
+        q4_gr_gate_mean_quant(hc_xn_, hc_gate_, mixed_out, mixed_xq, n_embd_, hc_, n, st_);
+    }
 }
 
 void Qwen4Exp::run_ple(Block& B, int n) {
-    lin(B.ple_key, d_ple_emb_, ple_k_, n);
-    lin(B.ple_value, d_ple_emb_, ple_v_, n);
+    pair_(B.ple_key, B.ple_value, d_ple_emb_, ple_k_, ple_v_, n);
     qwen4_grouped_rms_norm(ple_k_, fp(B.ple_norm_key), ple_kn_, n_embd_, hc_, n, rms_eps_, st_);
     qwen4_grouped_rms_norm(r_, fp(B.ple_norm_query), ple_qn_, n_embd_, hc_, n, rms_eps_, st_);
     qwen4_ple_gate_value(ple_kn_, ple_qn_, ple_v_, ple_gated_, n_embd_, hc_, n, st_);
@@ -895,25 +1052,109 @@ void Qwen4Exp::run_ple(Block& B, int n) {
                                     snap_bits_);
 }
 
+bool Qwen4Exp::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) {
+    if (!turbo_ || !xq_ || n < 1 || n > 8 || count < 2 || count > 8) return false;
+    const int n_in = ws[0]->n_in;
+    kernels::NativeMmvqMany m{};
+    int types[8];
+    bool same_type = true;
+    const int b6 = kernels::native_mmvq_b6_rows();
+    bool has_large_b6 = false;
+    for (int i = 0; i < count; ++i) {
+        const Dev* w = ws[i];
+        if (!w || !w->p || w->type == kTypeF32 || w->type == kTypeBF16 || w->n_in != n_in) return false;
+        const int tp = static_cast<int>(w->type);
+        if (b6 > 0 && n >= 2 && w->n_out >= 1024 && (tp == 12 || tp == 13 || tp == 14 || tp == 23))
+            has_large_b6 = true;
+        m.w[i] = w->p;
+        m.x_q8_1[i] = xq_;
+        m.y[i] = ys[i];
+        m.n_out[i] = w->n_out;
+        types[i] = tp;
+        same_type = same_type && (tp == types[0]);
+    }
+    m.count = count;
+    if (n == 1) {
+        if (same_type && kernels::native_mmvq_many_fits(types[0], m, n_in)) {
+            kernels::native_mmvq_many(types[0], m, n_in, st_);
+            return true;
+        }
+        if (kernels::native_mmvq_mixed_fits(types, m, n_in))
+            return kernels::native_mmvq_mixed(types, m, n_in, st_);
+        return false;
+    }
+    if (count == 2 && same_type &&
+        kernels::native_mmvq_pair(types[0], m.w[0], m.w[1], xq_, m.y[0], m.y[1], n_in, m.n_out[0], n, st_, m.n_out[1]))
+        return true;
+    if (!has_large_b6 && kernels::native_mmvq_mixed_rows_fits(types, m, n_in, n))
+        return kernels::native_mmvq_mixed_rows(types, m, n_in, n, st_);
+    return false;
+}
+
 void Qwen4Exp::run_gdn(Block& B, int slot, int n) {
-    if (B.wqkv_z.p) {
-        lin(B.wqkv_z, xn_, qkvz_, n, xq_);
-        qwen4_split_2(qkvz_, proj_, z_, conv_dim_, d_inner_, n, st_);
-    } else {
-        lin(B.wqkv, xn_, proj_, n, xq_);
-        lin(B.wz, xn_, z_, n, xq_);
-    }
-    if (B.beta_alpha.p) {
-        lin(B.beta_alpha, xn_, ba_, n, xq_);
-        qwen4_split_2(ba_, beta_, alpha_, v_heads_, v_heads_, n, st_);
-    } else {
-        lin(B.beta, xn_, beta_, n, xq_);
-        lin(B.alpha, xn_, alpha_, n, xq_);
-    }
     float* past = B.past[static_cast<size_t>(slot)];
     float* s = B.s[static_cast<size_t>(slot)];
+    if (turbo_ && n < kStageRows && B.wqkv_z.p && B.beta_alpha.p && s_dim_ == 128) {
+        const Dev* ws[2] = {&B.wqkv_z, &B.beta_alpha};
+        float* ys[2] = {qkvz_, ba_};
+        if (!lin_mixed(ws, ys, 2, n)) {
+            lin(B.wqkv_z, xn_, qkvz_, n, xq_);
+            lin(B.beta_alpha, xn_, ba_, n, xq_);
+        }
+        const bool q8_wo = (d_inner_ % 32 == 0) && is_quant_mat(B.wo.type);
+        q4_gdn_decode_fused(qkvz_, ba_, fp(B.conv), past, qkv_, alpha_, beta_, fp(B.dt), fp(B.a), s, fp(B.o_norm),
+                            gated_, q8_wo ? attn_q8_ : nullptr, s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
+                            snap_bits_ ? snap_at_ + (past - state_) : nullptr,
+                            snap_bits_ ? snap_at_ + (s - state_) : nullptr,
+                            rec_n_, snap_bits_);
+        lin(B.wo, gated_, ao_, n, q8_wo ? attn_q8_ : nullptr);
+        return;
+    }
+    uint32_t mqx_type = kTypeF32;
+    if (B.wqkv_z.p) {
+        lin(B.wqkv_z, xn_, qkvz_, n, xq_);
+        if (lin_fits_mmq(B.wqkv_z, n)) mqx_type = B.wqkv_z.type;
+    } else {
+        pair_(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
+        if (lin_fits_mmq(B.wz, n)) mqx_type = B.wz.type;
+    }
+    if (B.beta_alpha.p) {
+        const bool reuse = mqx_type != kTypeF32 && B.beta_alpha.type == mqx_type && lin_fits_mmq(B.beta_alpha, n);
+        lin(B.beta_alpha, xn_, ba_, n, xq_, 0, reuse);
+    } else {
+        pair_(B.beta, B.alpha, xn_, beta_, alpha_, n, xq_);
+    }
+#if defined(STRATA_POLY_TC_KERNELS)
+    if (turbo_ && !recording_ && !snap_bits_ && n >= 16 && q4_gdn_prompt_enabled()) {
+        const float* qkv_src = B.wqkv_z.p ? qkvz_ : proj_;
+        const int qkv_str = B.wqkv_z.p ? (conv_dim_ + d_inner_) : conv_dim_;
+        const float* z_src = B.wqkv_z.p ? (qkvz_ + conv_dim_) : z_;
+        const int z_str = B.wqkv_z.p ? (conv_dim_ + d_inner_) : d_inner_;
+        const float* a_src = B.beta_alpha.p ? (ba_ + v_heads_) : alpha_;
+        const float* b_src = B.beta_alpha.p ? ba_ : beta_;
+        const int ab_str = B.beta_alpha.p ? (2 * v_heads_) : v_heads_;
+        if (q4_gdn_prompt_fused(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str, fp(B.conv), past,
+                                fp(B.dt), fp(B.a), s, fp(B.o_norm), gated_, alpha_, beta_, qkv_,
+                                static_cast<size_t>(buf_rows_) * static_cast<size_t>(conv_dim_) * sizeof(float),
+                                s_dim_, v_heads_, k_heads_, n, rms_eps_, /*sigmoid_gate=*/true, st_)) {
+            lin(B.wo, gated_, ao_, n);
+            return;
+        }
+    }
+#endif
+    if (B.wqkv_z.p) qwen4_split_2(qkvz_, proj_, z_, conv_dim_, d_inner_, n, st_);
+    if (B.beta_alpha.p) qwen4_split_2(ba_, beta_, alpha_, v_heads_, v_heads_, n, st_);
     conv4_silu(proj_, past, fp(B.conv), qkv_, conv_dim_, n, st_, snap_bits_ ? snap_at_ + (past - state_) : nullptr,
                rec_n_, snap_bits_);
+#ifdef STRATA_POLY_GDN_MMA
+    static const bool gdn_mma_on = [] {
+        const char* v = std::getenv("STRATA_GDN_MMA");
+        return !(v && v[0] == '0');
+    }();
+    if (!(turbo_ && gdn_mma_on && !recording_ && !snap_bits_ && n >= 64 &&
+          gdn_mma_step_sigmoid(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), s, z_, fp(B.o_norm), gated_,
+                               s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, false)))
+#endif
     gdn_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), s, z_, fp(B.o_norm), gated_, s_dim_, v_heads_, k_heads_, n,
              rms_eps_, st_, snap_bits_ ? snap_at_ + (s - state_) : nullptr, rec_n_, snap_bits_,
              /*sigmoid_gate=*/true);
@@ -972,17 +1213,26 @@ const int32_t* Qwen4Exp::turns(int64_t pos, int n, int64_t* first) {
     return axes_;
 }
 
-void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n) {
+void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n, bool kv_proj_done, bool idx_k_done,
+                         bool wq_mqx_ready) {
     const size_t si = static_cast<size_t>(slot);
     const bool qkv = kv_is_quant(opt_.kv_format);
     const int kkind = kv_kind(opt_.kv_format);
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
     const long long* at = recording_ ? at_ : nullptr;
-    lin(B.wk, xn_, kraw_, n, xq_);
+    if (!kv_proj_done) {
+        const Dev* ws2[2] = {&B.wk, &B.wv};
+        float* ys2[2] = {kraw_, v_};
+        if (!lin_mixed(ws2, ys2, 2, n)) {
+            const bool wk_reuse = wq_mqx_ready && B.wk.type == B.wq.type && lin_fits_mmq(B.wk, n);
+            lin(B.wk, xn_, kraw_, n, xq_, 0, wk_reuse);
+            const bool wv_reuse = B.wv.type == B.wk.type && lin_fits_mmq(B.wk, n) && lin_fits_mmq(B.wv, n);
+            lin(B.wv, xn_, v_, n, xq_, 0, wv_reuse);
+        }
+    }
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
                    nullptr, axes, sections_, at ? at + 1 : nullptr);
-    lin(B.wv, xn_, v_, n, xq_);
     if (qkv) {
         if (at) {
             store_kv_q_at(k_, B.k_codes[si], B.k_scales[si], n_kv_ * head_dim_, at, n, 0, kkind, st_);
@@ -1001,7 +1251,10 @@ void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n) {
     if (B.has_idx) {
         float* ring = B.idx_ring[si];
         float* pool = B.idx_pool[si];
-        lin(B.idx_k, xn_, ikr_, n, xq_);
+        if (!idx_k_done) {
+            const bool ik_reuse = !kv_proj_done && B.idx_k.type == B.wv.type && lin_fits_mmq(B.wv, n) && lin_fits_mmq(B.idx_k, n);
+            lin(B.idx_k, xn_, ikr_, n, xq_, 0, ik_reuse);
+        }
         qwen4_idx_store_raw(ikr_, ring, ring_, idx_dim_, pos, n, st_, at);
         qwen4_idx_pool(ring, ring_, pool, fp(B.idx_k_norm), idx_dim_, n_rot_, theta_scale_, kpool_, pos, n, rms_eps_,
                        st_, at);
@@ -1020,15 +1273,31 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
     const int32_t* axes = turns(pos, n, &first_rot);
     const long long* at = recording_ ? at_ : nullptr;
 
-    // Q + output gate (interleaved per head), then K, V, and QSA indexer store
-    lin(B.wq, xn_, qg_, n, xq_);
-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first_rot, n,
-                   rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
-    qsa_store(B, slot, pos, n);
-
-    const float scale = 1.f / std::sqrt(float(head_dim_));
     // Tokens at pos < idx_top_k + kpool - 1 see all KV rows -> exact dense causal attention!
     const int dense_rows = B.has_idx ? static_cast<int>(std::clamp<int64_t>(idx_top_k_ + kpool_ - 1 - pos, 0, n)) : n;
+
+    // Fuse Q, K, V, and QSA indexer projections into one multi-matrix MMVQ launch when eligible (decode/verify)
+    bool qkv_done = false, idx_k_done = false, idx_q_done = false;
+    if (B.has_idx && dense_rows == 0) {
+        const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q, &B.idx_k};
+        float* ys5[5] = {qg_, kraw_, v_, iqr_, ikr_};
+        if (lin_mixed(ws5, ys5, 5, n)) qkv_done = idx_k_done = idx_q_done = true;
+    } else if (B.has_idx) {
+        const Dev* ws4[4] = {&B.wq, &B.wk, &B.wv, &B.idx_k};
+        float* ys4[4] = {qg_, kraw_, v_, ikr_};
+        if (lin_mixed(ws4, ys4, 4, n)) qkv_done = idx_k_done = true;
+    }
+    if (!qkv_done) {
+        const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
+        float* ys3[3] = {qg_, kraw_, v_};
+        qkv_done = lin_mixed(ws3, ys3, 3, n);
+    }
+    if (!qkv_done) lin(B.wq, xn_, qg_, n, xq_);
+    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first_rot, n,
+                   rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+    qsa_store(B, slot, pos, n, qkv_done, idx_k_done, !qkv_done && lin_fits_mmq(B.wq, n));
+
+    const float scale = 1.f / std::sqrt(float(head_dim_));
 
     if (dense_rows > 0) {
         if (dense_rows >= kStageRows) {
@@ -1044,6 +1313,8 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
         }
     }
 
+    bool v3_gated_done = false;
+    const bool q_wo = turbo_ && (n < kStageRows) && ((n_head_ * head_dim_) % 32 == 0) && is_quant_mat(B.wo.type);
     if (dense_rows < n) {
         const int first = dense_rows;
         const int m = n - first;
@@ -1051,8 +1322,10 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
         const long long* at_tail = at ? at + 2 * first : nullptr;
         float* pool = B.idx_pool[si];
         const size_t q8_row = kernels::native_q8_1_bytes(n_embd_);
-        lin(B.idx_q, xn_ + static_cast<size_t>(first) * static_cast<size_t>(n_embd_), iqr_, m,
-            static_cast<const uint8_t*>(xq_) + static_cast<size_t>(first) * q8_row);
+        if (!idx_q_done) {
+            lin(B.idx_q, xn_ + static_cast<size_t>(first) * static_cast<size_t>(n_embd_), iqr_, m,
+                static_cast<const uint8_t*>(xq_) + static_cast<size_t>(first) * q8_row);
+        }
         int64_t idx_first;
         const int32_t* idx_axes = turns(pos + first, m, &idx_first);
         head_norm_rope(iqr_, idx_dim_, fp(B.idx_q_norm), iq_, idx_dim_, idx_heads_, n_rot_, theta_scale_, idx_first,
@@ -1062,18 +1335,52 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
             c = std::min(idx_score_rows_, m - t);
             const float* qt = iq_ + static_cast<size_t>(t) * static_cast<size_t>(idx_heads_) * static_cast<size_t>(idx_dim_);
             const long long* at_c = at_tail ? at_tail + 2 * t : nullptr;
-            qwen4_idx_score(qt, pool, idx_score_, idx_score_stride_, idx_dim_, idx_heads_, kpool_, pos + first + t, c,
-                            st_, at_c, at_c ? room(n) : 0);
-            idx_select(idx_score_, idx_score_stride_, sel_ + static_cast<size_t>(t) * static_cast<size_t>(sel_stride_),
-                       sel_stride_, n_top, kpool_, pos + first + t, c, st_, at_c);
+            if (turbo_) {
+                const int64_t end_pos = at_c ? static_cast<int64_t>(room(n)) : (pos + first + t + c);
+                const int max_blocks = std::min(idx_score_stride_, static_cast<int>((end_pos + kpool_ - 1) / kpool_));
+                q4_qsa_score(qt, pool, idx_score_, idx_score_stride_, max_blocks, idx_heads_, idx_dim_, kpool_,
+                             pos + first + t, c, st_, at_c);
+                q4_qsa_topk(idx_score_, idx_score_stride_,
+                            sel_ + static_cast<size_t>(t) * static_cast<size_t>(sel_stride_), sel_stride_,
+                            sel_count_ + static_cast<size_t>(t), n_top, kpool_, pos + first + t, c, st_, at_c);
+            } else {
+                qwen4_idx_score(qt, pool, idx_score_, idx_score_stride_, idx_dim_, idx_heads_, kpool_, pos + first + t,
+                                c, st_, at_c, at_c ? room(n) : 0);
+                idx_select(idx_score_, idx_score_stride_,
+                           sel_ + static_cast<size_t>(t) * static_cast<size_t>(sel_stride_), sel_stride_, n_top, kpool_,
+                           pos + first + t, c, st_, at_c);
+            }
         }
         const size_t q_off = static_cast<size_t>(first) * static_cast<size_t>(n_head_) * static_cast<size_t>(head_dim_);
-        qwen4_attend_sparse(q_ + q_off, keys, vals, sel_, sel_stride_, n_top, kpool_, pos + first, m, att_ + q_off,
-                            head_dim_, n_head_, n_kv_, scale, st_, sparse_tmp_, at_tail, kq, vq);
+        if (turbo_ && (opt_.kv_format == KvFmt::kFp16 || opt_.kv_format == KvFmt::kQ8_0)) {
+#if defined(STRATA_POLY_TC_KERNELS)
+            const bool fuse_gate = (first == 0);
+            const float* qg_sub = fuse_gate ? qg_ : nullptr;
+            void* q8_sub = (fuse_gate && q_wo) ? attn_q8_ : nullptr;
+            float* out_sub = (fuse_gate && q_wo) ? nullptr : (att_ + q_off);
+            if (q4_qsa_attend_v3(q_ + q_off, keys, vals, kq, vq, nullptr, nullptr, sel_, sel_stride_, sel_count_,
+                                  out_sub, sparse_tmp_, sparse_tmp_floats_, head_dim_, n_head_, n_kv_, m, scale, 0, st_,
+                                  qg_sub, q8_sub)) {
+                v3_gated_done = fuse_gate;
+            } else
+#endif
+            q4_qsa_attend(q_ + q_off, keys, vals, kq, vq, sel_, sel_stride_, sel_count_, att_ + q_off,
+                          sparse_tmp_, sparse_tmp_floats_, head_dim_, n_head_, n_kv_, m, scale, 0, st_);
+        } else {
+            qwen4_attend_sparse(q_ + q_off, keys, vals, sel_, sel_stride_, n_top, kpool_, pos + first, m, att_ + q_off,
+                                head_dim_, n_head_, n_kv_, scale, st_, sparse_tmp_, at_tail, kq, vq);
+        }
     }
 
-    mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
-    lin(B.wo, att_, ao_, n);
+    if (v3_gated_done) {
+        lin(B.wo, att_, ao_, n, q_wo ? attn_q8_ : nullptr);
+    } else if (q_wo) {
+        q4_mul_sigmoid_q8_1(att_, qg_, attn_q8_, head_dim_, n_head_, n, st_);
+        lin(B.wo, att_, ao_, n, attn_q8_);
+    } else {
+        mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+        lin(B.wo, att_, ao_, n);
+    }
 }
 
 void Qwen4Exp::apply_loop_ctrl(const Dev& down, const Dev& forget, const Dev& gain,
@@ -1118,35 +1425,55 @@ void Qwen4Exp::layer_head(Layer& L, int il, int n) {
     }
 
     // 1. Attention HC mix (+ optional cross-pass loop gate)
+    void* fused_xq = (turbo_ && !use_loop && n < kStageRows && (n_embd_ % 32 == 0)) ? xq_ : nullptr;
     hc_mix(r_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_down, B.hc_attn_up, B.hc_attn_inject, xn_, inj_attn_,
-           n);
+           n, fused_xq);
     if (use_loop) {
         apply_loop_ctrl(B.loop_attn_down, B.loop_attn_forget, B.loop_attn_gain, xn_, m_attn_, xn_, n);
+        if (n < kStageRows) kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    } else if (n < kStageRows && !fused_xq) {
+        kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
     }
-    if (n < kStageRows) kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
 
     if (B.gdn) run_gdn(B, slot, n);
     else run_qsa(B, slot, pos_, n);
     dbg("attn", il, ao_, n_embd_);
 
-    qwen4_hc_combine(r_, ao_, inj_attn_, n_embd_, hc_, n, st_);
-
-    // 2. FFN HC mix (+ optional cross-pass loop gate)
-    hc_mix(r_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_down, B.hc_ffn_up, B.hc_ffn_inject, xn_, inj_ffn_, n);
+    // 2. Fused attention residual scatter + FFN HC mix (+ optional cross-pass loop gate)
+    hc_mix(r_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_down, B.hc_ffn_up, B.hc_ffn_inject, xn_, inj_ffn_, n,
+           fused_xq, r_, ao_, inj_attn_);
     if (use_loop) {
         apply_loop_ctrl(B.loop_ffn_down, B.loop_ffn_forget, B.loop_ffn_gain, xn_, m_ffn_, xn_, n);
+        if (n < kStageRows) kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    } else if (n < kStageRows && !fused_xq) {
+        kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
     }
-    if (n < kStageRows) kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
     if (!batched(L, n)) moe_router(L, n);
 }
 
-void Qwen4Exp::layer_tail(Layer&, int, int n) {
-    qwen4_hc_combine(r_, fo_, inj_ffn_, n_embd_, hc_, n, st_);
+bool Qwen4Exp::defer_moe_combine(const Layer&, int n) const {
+    return turbo_ && in_card_moe_ && !bell_ && n < kStageRows;
+}
+
+bool Qwen4Exp::moe_sum_later(const Layer& L, int n) const {
+    return defer_moe_combine(L, n);
+}
+
+void Qwen4Exp::layer_tail(Layer& L, int, int n) {
+    if (defer_moe_combine(L, n)) {
+        q4_moe_combine_gr_write(r_, fo_, sg_, d_, d_wts_, nullptr, d_ids_, inj_ffn_, nullptr, 0,
+                                n_embd_, n_used_, hc_, n, st_);
+    } else if (turbo_) {
+        q4_gr_write(r_, fo_, inj_ffn_, n_embd_, hc_, n, st_);
+    } else {
+        qwen4_hc_combine(r_, fo_, inj_ffn_, n_embd_, hc_, n, st_);
+    }
 }
 
 void Qwen4Exp::shift_rows(ptrdiff_t by) {
     Engine::shift_rows(by);
     inj_ffn_ += by * hc_;
+    if (sg_) sg_ += by;
     if (d_ple_emb_) d_ple_emb_ += by * n_embd_;
     if (has_loop()) {
         const ptrdiff_t core_stride = static_cast<ptrdiff_t>(core_end_ - core_start_) * n_embd_;
@@ -1164,7 +1491,7 @@ void Qwen4Exp::output_rows(int first, int rows, float* h) {
         // Save the pre-head 4-stream residual for MTP drafting (hn_[1..rows])
         copy2(r_src, hn_ + static_cast<size_t>(hc_dim_), rows * hc_dim_, nullptr, nullptr, 0, st_);
     }
-    hc_mix(r_src, hc_head_norm_, Dev{}, hc_head_down_, hc_head_up_, Dev{}, h, nullptr, rows);
+    if (h) hc_mix(r_src, hc_head_norm_, Dev{}, hc_head_down_, hc_head_up_, Dev{}, h, nullptr, rows);
 }
 
 void Qwen4Exp::mtp_project(const int32_t* tokens, int64_t pos, const float* h_in, int m) {
@@ -1195,7 +1522,7 @@ void Qwen4Exp::mtp_project(const int32_t* tokens, int64_t pos, const float* h_in
 void Qwen4Exp::draft_rows(const int32_t* tokens, int first, int n) {
     if (block_layer_ && first < n) {
         Block& B = blocks_[static_cast<size_t>(n_layer_)];
-        const int max_m = std::max(1, rows_ / hc_);
+        const int max_m = std::max(1, buf_rows_ / hc_);
         for (int off = first; off < n; off += max_m) {
             const int m = std::min(max_m, n - off);
             mtp_project(tokens + off, pos_ + off, hn_ + static_cast<size_t>(off) * static_cast<size_t>(hc_dim_), m);
@@ -1210,13 +1537,48 @@ void Qwen4Exp::draft_rows(const int32_t* tokens, int first, int n) {
 }
 
 void Qwen4Exp::draft_step(int32_t token, int i) {
+    draft_step_run(token, i);   // with the toggle off the engine's likeliest() follows
+}
+
+bool Qwen4Exp::draft_step_pick(int32_t token, int i) {
+    if (!turbo_) return false;
+    draft_step_run(token, i);
+    return true;
+}
+
+void Qwen4Exp::draft_step_run(int32_t token, int i) {
     Layer& L = layers_[static_cast<size_t>(n_layer_)];
     Block& B = blocks_[static_cast<size_t>(n_layer_)];
     float* own = hn_ + static_cast<size_t>(hc_dim_);
     const int64_t row = pos_ + i;
 
-    const bool use_card = card_moe(1) && L.full_cached && L.card != 0;
+    const bool use_card = card_moe(1) && L.full_cached && L.card != 0 &&
+                          kernels::native_mmvq_ids_supported(static_cast<int>(L.gu_type)) &&
+                          kernels::native_mmvq_ids_supported(static_cast<int>(L.d_type));
     const bool replay = opt_.graphs && !opt_.dump && use_card && L.card == 1;
+    auto run_draft_head_and_pick = [&] {
+        copy2(mtp_r_, own, hc_dim_, nullptr, nullptr, 0, st_);
+        if (!turbo_) {
+            hc_mix(mtp_r_, d_hc_head_norm_, Dev{}, d_hc_head_down_, d_hc_head_up_, Dev{}, xn_, nullptr, 1);
+            Dev head = output_;
+            head.n_out = Engine::draft_rows();
+            lin(head, xn_, logits_, 1);
+            finish_logits(logits_, 1);   // the engine's likeliest() follows (draft_step_pick() returns false)
+        } else if (draft_head_q4_) {
+            hc_mix(mtp_r_, d_hc_head_norm_, Dev{}, d_hc_head_down_, d_hc_head_up_, Dev{}, xn_, nullptr, 1);
+            q4_draft_head_gemv(draft_head_q4_, xn_, draft_head_act_, logits_, n_embd_, draft_q4_rows_, 1, 1.0f, st_);
+            finish_logits(logits_, 1);
+            q4_likeliest_remap(logits_, draft_q4_rows_, draft_vocab_dev_, h_guess_, st_);
+        } else {
+            hc_mix(mtp_r_, d_hc_head_norm_, Dev{}, d_hc_head_down_, d_hc_head_up_, Dev{}, xn_, nullptr, 1, xq_);
+            Dev head = output_;
+            head.n_out = Engine::draft_rows();
+            lin(head, xn_, logits_, 1, xq_);
+            finish_logits(logits_, 1);
+            likeliest(logits_, head.n_out, h_guess_, st_);
+        }
+    };
+
     if (replay) {
         if (!ev_hr_) {
             cudaEvent_t ev = nullptr;
@@ -1246,25 +1608,23 @@ void Qwen4Exp::draft_step(int32_t token, int i) {
                 lin(d_proj_, mtp_cat_, mtp_r_, hc_);
 
                 hc_mix(mtp_r_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_down, B.hc_attn_up, B.hc_attn_inject,
-                       xn_, inj_attn_, 1);
-                kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+                       xn_, inj_attn_, 1, xq_);
                 run_qsa(B, 0, row, 1);
-                qwen4_hc_combine(mtp_r_, ao_, inj_attn_, n_embd_, hc_, 1, st_);
 
                 hc_mix(mtp_r_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_down, B.hc_ffn_up, B.hc_ffn_inject, xn_,
-                       inj_ffn_, 1);
-                kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+                       inj_ffn_, 1, xq_, mtp_r_, ao_, inj_attn_);
                 router_scores(L, 1);
+                in_card_moe_ = true;
                 moe_shared(L, n_layer_, 1);
                 moe_card(L, n_layer_, 1);
-                qwen4_hc_combine(mtp_r_, fo_, inj_ffn_, n_embd_, hc_, 1, st_);
+                if (turbo_)
+                    q4_moe_combine_gr_write(mtp_r_, fo_, sg_, d_, d_wts_, nullptr, d_ids_, inj_ffn_, nullptr, 0,
+                                            n_embd_, n_used_, hc_, 1, st_);
+                else
+                    qwen4_hc_combine(mtp_r_, fo_, inj_ffn_, n_embd_, hc_, 1, st_);
+                in_card_moe_ = false;
 
-                copy2(mtp_r_, own, hc_dim_, nullptr, nullptr, 0, st_);
-                hc_mix(mtp_r_, d_hc_head_norm_, Dev{}, d_hc_head_down_, d_hc_head_up_, Dev{}, xn_, nullptr, 1);
-                Dev head = output_;
-                head.n_out = Engine::draft_rows();
-                lin(head, xn_, logits_, 1);
-                finish_logits(logits_, 1);
+                run_draft_head_and_pick();
             });
         }
         pos_ = saved_pos;
@@ -1276,31 +1636,32 @@ void Qwen4Exp::draft_step(int32_t token, int i) {
     mtp_project(&token, row, i == 0 ? hn_ : own, 1);
 
     hc_mix(mtp_r_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_down, B.hc_attn_up, B.hc_attn_inject, xn_,
-           inj_attn_, 1);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+           inj_attn_, 1, xq_);
     run_qsa(B, 0, row, 1);
-    qwen4_hc_combine(mtp_r_, ao_, inj_attn_, n_embd_, hc_, 1, st_);
 
-    hc_mix(mtp_r_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_down, B.hc_ffn_up, B.hc_ffn_inject, xn_, inj_ffn_, 1);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+    hc_mix(mtp_r_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_down, B.hc_ffn_up, B.hc_ffn_inject, xn_, inj_ffn_, 1,
+           xq_, mtp_r_, ao_, inj_attn_);
     moe_router(L, 1);
     ck(cudaEventRecord(static_cast<cudaEvent_t>(ev_), cs(st_)), "router");
+    in_card_moe_ = use_card;
     moe_shared(L, n_layer_, 1);
     tok_ = nullptr;
     if (use_card && moe_card(L, n_layer_, 1)) {
         stats_.gpu_experts += n_used_;
-    } else if (moe(L, n_layer_, 1)) {
-        moe_add(1);
+        if (turbo_)
+            q4_moe_combine_gr_write(mtp_r_, fo_, sg_, d_, d_wts_, nullptr, d_ids_, inj_ffn_, nullptr, 0,
+                                    n_embd_, n_used_, hc_, 1, st_);
+        else
+            qwen4_hc_combine(mtp_r_, fo_, inj_ffn_, n_embd_, hc_, 1, st_);
+        in_card_moe_ = false;
+    } else {
+        in_card_moe_ = false;
+        if (moe(L, n_layer_, 1)) moe_add(1);
+        if (turbo_) q4_gr_write(mtp_r_, fo_, inj_ffn_, n_embd_, hc_, 1, st_);
+        else qwen4_hc_combine(mtp_r_, fo_, inj_ffn_, n_embd_, hc_, 1, st_);
     }
-    qwen4_hc_combine(mtp_r_, fo_, inj_ffn_, n_embd_, hc_, 1, st_);
 
-    // Next draft step reads this 4-stream residual as its h
-    copy2(mtp_r_, own, hc_dim_, nullptr, nullptr, 0, st_);
-    hc_mix(mtp_r_, d_hc_head_norm_, Dev{}, d_hc_head_down_, d_hc_head_up_, Dev{}, xn_, nullptr, 1);
-    Dev head = output_;
-    head.n_out = Engine::draft_rows();
-    lin(head, xn_, logits_, 1);
-    finish_logits(logits_, 1);
+    run_draft_head_and_pick();
 }
 
 void Qwen4Exp::route(int, const float* logits, int32_t, int* ids, float* w, float* tmp) const {
@@ -1330,14 +1691,46 @@ bool Qwen4Exp::route_card(int, int n, int32_t* ids, float* w) {
     return true;
 }
 
+bool Qwen4Exp::fuse_sh_gate(const Layer& L, int il, int n) const {
+    if (!turbo_ || n >= kStageRows || il < 0 || il >= static_cast<int>(blocks_.size())) return false;
+    const Dev& g = L.gate_inp;
+    const Dev& s = blocks_[static_cast<size_t>(il)].sh_gate_inp;
+    return g.p && s.p && g.type == s.type && (g.type == kTypeF32 || g.type == kTypeBF16) && g.n_in == s.n_in;
+}
+
+void Qwen4Exp::router_scores(const Layer& L, int n) {
+    const int il = static_cast<int>(&L - layers_.data());
+    if (fuse_sh_gate(L, il, n)) {
+        lin_pair(L.gate_inp, blocks_[static_cast<size_t>(il)].sh_gate_inp, xn_, rl_, sg_, n, xq_);
+        if (sg_ready_.size() != blocks_.size()) sg_ready_.assign(blocks_.size(), 0);
+        sg_ready_[static_cast<size_t>(il)] = 1;
+        return;
+    }
+    Engine::router_scores(L, n);
+}
+
 void Qwen4Exp::moe_shared(const Layer& L, int il, int n) {
+    // IBS-only (boundary review item 12): with the fused shared gate, sg_ is written by router_scores() and only read
+    // here.  A path that reaches moe_shared() without ever running router_scores() would gate with a stale sg_.
+    // (A host flag cannot see which call wrote it once the head runs from a CUDA graph, so this only catches a
+    // layer whose router_scores() has not run at all.)
+    if (fuse_sh_gate(L, il, n) && (static_cast<size_t>(il) >= sg_ready_.size() || !sg_ready_[static_cast<size_t>(il)]))
+        throw std::logic_error("Qwen4Exp::moe_shared: the fused shared gate needs router_scores() to run first");
     const void* xq = n < kStageRows ? xq_ : nullptr;
-    lin(L.sh_gate, xn_, g_, n, xq);
-    lin(L.sh_up, xn_, u_, n, xq);
-    swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[static_cast<size_t>(il)], st_);
-    lin(L.sh_down, h_, fo_, n);
-    lin(blocks_[static_cast<size_t>(il)].sh_gate_inp, xn_, sg_, n);
-    mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
+    const Dev* ws[2] = {&L.sh_gate, &L.sh_up};
+    float* ys[2] = {g_, u_};
+    if (!lin_mixed(ws, ys, 2, n)) pair_(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq);
+    if (turbo_ && n < kStageRows && (n_ff_shexp_ % 32 == 0) && is_quant_mat(L.sh_down.type)) {
+        q4_swiglu_clamp_q8_1(g_, u_, sh_q8_, n_ff_shexp_, n, clamp_shexp_[static_cast<size_t>(il)], st_);
+        lin(L.sh_down, h_, fo_, n, sh_q8_);
+    } else {
+        swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[static_cast<size_t>(il)], st_);
+        lin(L.sh_down, h_, fo_, n);
+    }
+    if (!fuse_sh_gate(L, il, n)) lin(blocks_[static_cast<size_t>(il)].sh_gate_inp, xn_, sg_, n);
+    if (!defer_moe_combine(L, n)) {
+        mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
+    }
 }
 
 }  // namespace strata::poly
