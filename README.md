@@ -24,6 +24,47 @@ A fork of [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) (which 
   - Decode / Speculative Window: **`sm_80+` Tensor-Core (`mma.sync.aligned.m16n8k16.f32.f16.f16.f32`) split-KV MLA kernel** (8 warps/block, 128 splits, vectorized 128-bit `uint4` KV staging, shared-memory `IQ4_NL` LUT with zero constant-cache serialization, 1-step 256-thread softmax, empty-split fast exit; portable scalar fallback for `sm_75`). Keeps LingLoop-8B above **103–106 tok/s even at 120K context** (`1.82×–2.09×` faster than scalar MLA).
 - **Bailing V3 Tool-Calling Chat Template (`tools/bailing_v3.jinja`)**: fixes post-tool-call thinking when OpenAI-compatible clients omit `reasoning_content` on previous assistant tool turns.
 
+### What's new: the Phase 4.4 engine back-port (2026-12-11)
+
+The C++ engine work from our [InsanelyBiasedRusty_Strata](https://github.com/tyoung515-svg/InsanelyBiasedRusty_Strata) fork (through its Phase 4.4 merge, plus its `iota_` padding fix) is now in this repo. It brings correctness fixes, the Qwen4 "Turbo" path, and the PolyStrata 4.4 kernels as switches. Every change, its source commit and its measurement are listed in [UPSTREAM.md](UPSTREAM.md#back-port-from-insanelybiasedrusty_strata-branch-backportrusty-44-2026-12-10).
+
+Each change was checked in one of three ways:
+- **Bit-exact:** frozen experts, greedy decoding, same tokens and same top probabilities.
+- **Placement-only:** only which experts sit in VRAM changes.
+- **Quality check, for numeric changes:** teacher-forced KLD stays within 0.004–0.010 and top-1 agreement at or above 95%.
+
+Ling-3.0-tiny and WebBrain-LingLoop keep their 128-token output identical to the old build, with KLD ≤ 0.0004.
+
+**Speed** (Qwen4-35B-A3B-UD-IQ4_NL, `--kv q8_0`, RTX 4070 Ti SUPER 16 GB, median of 3–5 runs). Decode and prefill are in tok/s; Rusty C++ is the same engine built from the Rusty fork.
+
+| Prompt | Old decode | New decode | Rusty C++ decode | Old prefill | New prefill |
+|---|---:|---:|---:|---:|---:|
+| 1k | 99.1 | **123.9** | 124.3 | 1,033 | 1,163 |
+| 1k + MTP | 121.3 | **176.3** | 175.3 | 981 | 1,089 |
+| 4k | 90.0 | **120.4** | 120.7 | 1,360 | **3,003** |
+| 4k + MTP | 109.5 | **175.6** | 174.5 | 1,299 | **2,875** |
+| 16k | 88.9 | **119.6** | 119.8 | 1,249 | **4,139** |
+| 16k + MTP | 110.9 | **172.2** | 172.8 | 1,202 | **4,030** |
+
+A 25.7k-token agent cold read goes from 510 to 3,841 tok/s. MTP acceptance runs 3–8 points lower than before (Rusty shows the same), and the speed gain more than covers it. Ling-3.0-tiny with the DFlash drafter, measured on real text, is level with or up to 20% faster than before.
+
+**Defaults and switches** (set the environment variable to turn the item off or on):
+
+| Item | Default | Switch | Measured effect |
+|---|---|---|---|
+| Qwen4 Turbo path | on | `STRATA_QWEN4_TURBO=0` | +26–38% decode, 1.9–2.8× prefill |
+| Doorbell MoE (BELL / BELL_MULTI) | on (Qwen4) | `STRATA_QWEN4_BELL=0`, `STRATA_POLY_BELL_MULTI=0` | +13–14% decode |
+| QSA tensor-core prefill (QSA_V3) | on (CUDA sm_80+) | `STRATA_QSA_V3=0` | +13% prefill at 16k |
+| GDN tensor-core prefill (GDN_MMA) | on | `STRATA_GDN_MMA=0` | +5–6% prefill at 4k |
+| Fused MoE (MOE_FUSED) | Qwen4 only | `STRATA_POLY_MOE_FUSED=1` widens it | +2–3% decode; it changes the numbers on Ling/WebBrain for about 1%, so it stays off there |
+| Staged tiles, GDN prompt kernel, CCD-local threads | off | opt-in | +1% or less, or slower decode |
+
+#### Known issue: resuming from the prompt end is not bit-equal to a cold read
+
+Resuming a conversation from the prompt-end checkpoint (or from the last generated token) gives output that is close to, but not bit-for-bit equal to, reading the same text cold. Greedy output first differs within about 10 tokens. A resume from a checkpoint taken inside a longer read *is* equal to a cold read.
+
+The issue predates this back-port: the previous build does the same, with or without Turbo and `gdn_mma`. It has not yet been measured with teacher-forced KLD. That test is planned, as is a look at whether the prompt-end checkpoint can be made exact.
+
 ### Quick Start (Windows + CUDA)
 
 ```powershell
@@ -101,6 +142,12 @@ Niko1221. The front end is built from [llama.cpp / ggml](https://github.com/ggml
 mtmd code. Qwen3.8-Flash-Next and Qwen3.6-35B-A3B are by the Qwen team; the IQ3_XXS GSQ-RCO file is
 [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)'s, the Qwen3.6 files are
 [Unsloth](https://huggingface.co/unsloth)'s. Upstream's full credits: [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md#credits).
+The Phase 4.4 kernels are PolyStrata's opt-in ports:
+- QSA tensor-core and GDN prompt kernels: portions adapted from Basalt (jesdga95) and Infernix / NInfer (Ian Ranson, Neroued and contributors), under Apache-2.0.
+- NVFP4 KV codec: EscobozaEstrada's, from Strata.
+- `gdn_mma` kernel: adapted from llama.cpp/ggml (PR #29353, MIT).
+
+Each file keeps its own notice, and [UPSTREAM.md](UPSTREAM.md) lists the sources.
 MIT License ([LICENSE](LICENSE)); some parts and every model have their own licenses
 ([which ones](docs/HOW_IT_WORKS.md#license)).
 
