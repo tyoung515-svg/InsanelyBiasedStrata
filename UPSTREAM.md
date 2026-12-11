@@ -269,6 +269,11 @@ Step B (shared engine work that does not depend on Turbo, E0 items):
   `runs/verify-phase4.1-20261208.md` finding A: silent wrong weights). Class E1: it changes which experts a cut keeps and
   only when a cache is resized, so a frozen run (which never resizes) is unaffected. Rusty cuts the time to the first token
   after a prompt refill (boundary review item 3); not measured in isolation there or here.
+- **Engine::draft() boundary fixes** (`engine.cpp`; Rusty `d95a0f6`, Phase 4.1 boundary audit, found by the Step D review). `draft()` calls
+  `end_read()` before `cover()`, because the draft block's scratch is the prompt buffers Qwen4Exp lends to the expert cache between
+  prompts (a draft after a long read could otherwise write into a lent `mqx_`); and the stream sync before `draft_step_pick` runs only for
+  `i == 0` (later draft calls follow a draft step on the same stream; the sync after the step stays). Class E0: strict frozen identity
+  9/9 vs the Step D build, `poly_draft_race_test` pass, memcheck clean (BELL=0). Unmeasured for speed in isolation.
 - **I5 + F3, speculation Gate and pinned frozen draft timing** (`src/poly/guesses.hpp`, `main.cpp`, `engine.hpp`; Rusty
   `dda424e` for the Gate, `b796b33` and `b3f2410` for F3). Gate: the block is asked for the first 24 rounds (was 16),
   switches off after 2 rounds without it (was 4), keeps asking while it is within 10% of paying (hysteresis: `pays`
